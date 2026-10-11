@@ -1,0 +1,1 @@
+{"description":"Swing Studio 校准标注集：人工逐帧看保存后的剪辑得出的标准答案。时间一律是剪辑内秒数（clip-local），格式见同目录 README.md。真实标注写进这个文件（不要改 manifest.example.json）。","samples":[],"version":1}
