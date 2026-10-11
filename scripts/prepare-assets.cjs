@@ -14,6 +14,22 @@ async function run() {
   const webm = path.dirname(require.resolve('fix-webm-duration'));
   await fs.copyFile(path.join(webm, 'fix-webm-duration.js'), path.join(root, 'vendor/fix-webm-duration.js'));
   await fs.copyFile(path.join(webm, 'LICENSE'), path.join(root, 'vendor/fix-webm-duration-LICENSE'));
+  // Launch-monitor OCR (Segment 4): tesseract.js ESM + worker, the LSTM WASM
+  // cores (SIMD with non-SIMD fallback) and the integer English language
+  // data, all copied into vendor/ocr so recognition runs fully offline.
+  const tess = path.dirname(require.resolve('tesseract.js/package.json'));
+  const tessCore = path.dirname(require.resolve('tesseract.js-core/package.json'));
+  const tessData = path.dirname(require.resolve('@tesseract.js-data/eng/package.json'));
+  const ocrDir = path.join(root, 'vendor', 'ocr');
+  await fs.mkdir(path.join(ocrDir, 'lang'), { recursive: true });
+  await fs.copyFile(path.join(tess, 'dist', 'tesseract.esm.min.js'), path.join(ocrDir, 'tesseract.esm.min.js'));
+  await fs.copyFile(path.join(tess, 'dist', 'worker.min.js'), path.join(ocrDir, 'worker.min.js'));
+  await fs.copyFile(path.join(tess, 'dist', 'tesseract.min.js.LICENSE.txt'), path.join(ocrDir, 'tesseract-LICENSE.txt'));
+  // The *.wasm.js builds are self-contained (WASM embedded), so the bare
+  // .wasm binaries are not copied; vendor/ocr totals ~11 MB.
+  for (const f of ['tesseract-core-simd-lstm.wasm.js', 'tesseract-core-lstm.wasm.js'])
+    await fs.copyFile(path.join(tessCore, f), path.join(ocrDir, f));
+  await fs.copyFile(path.join(tessData, '4.0.0_best_int', 'eng.traineddata.gz'), path.join(ocrDir, 'lang', 'eng.traineddata.gz'));
   const models = path.join(root, 'models');
   await fs.mkdir(models, { recursive: true });
   const file = path.join(models, 'pose_landmarker_full.task');

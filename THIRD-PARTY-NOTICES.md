@@ -10,3 +10,5 @@ No proprietary golf diagnosis dataset or trained golf fault classifier is includ
 - FFmpeg 6.1.1 essentials Windows build (gyan.dev), installed through ffmpeg-static 5.3.0. Executed as a separate local process for video probing and trimming. GPLv3 build; license and build README are included as vendor/ffmpeg.exe.LICENSE and vendor/ffmpeg.exe.README. FFmpeg source: https://ffmpeg.org/download.html ; build sources: https://www.gyan.dev/ffmpeg/builds/ ; binary distribution: https://github.com/eugeneware/ffmpeg-static/releases .
 
 - QR Code Generator 2.0.4 by Kazuhiko Arase, MIT. Browser module bundled as vendor/qrcode.mjs with its copyright/license header. https://github.com/kazuhikoarase/qrcode-generator
+- Tesseract.js 5.1.1 and tesseract.js-core 5.1.1: Apache-2.0. WASM port of the Tesseract OCR engine (Apache-2.0), bundled under vendor/ocr with its license notice as vendor/ocr/tesseract-LICENSE.txt. https://github.com/naptha/tesseract.js
+- English OCR language data (@tesseract.js-data/eng 1.0.0, 4.0.0_best_int integer model): Apache-2.0, bundled as vendor/ocr/lang/eng.traineddata.gz. https://github.com/tesseract-ocr/tessdata
