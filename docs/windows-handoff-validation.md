@@ -73,6 +73,12 @@ The user confirmed A = 一二 and B = 布布. A new isolated restored-library di
 
 The staged library passes integrity_check and foreign_key_check; new source, evidence, outcomes and stage tables are empty, and new source_fps/source_id fields remain null. Packaged Windows Electron QA on a further copy opened and played all 7 clips, rendered both old analyses, switched the confirmed profiles and reloaded successfully with no page errors. Database comparison after QA confirmed all original video rows unchanged. These recovery artifacts remain local and ignored. Production database replacement and installation have **not** been performed.
 
+### Approved production database activation
+
+The user subsequently approved replacing the production database. On 2026-10-11, after confirming no Swing Studio process was running, the current data directory was fully backed up and all **117 files** were hash-checked. The old DB and its empty sidecars were also retained under a separate name. The first activation attempt stopped before replacement because the read-only inspection had created empty WAL/SHM files; no DB replacement occurred during that attempt. Inspection was moved to disposable copies and empty sidecars were preserved alongside the old DB.
+
+The approved second attempt installed the verified restored database successfully. Post-activation integrity_check and foreign_key_check passed; all video rows equal the verified staged records, and all nine existing processed media files still match their original hashes. Production now contains 一二 4 clips / 1 analysis and 布布 3 clips / 1 analysis. Two unregistered 布布 video files were additionally copied to unlinked-videos/布布 without fabricated metadata. Full backup, retained previous DB and activation receipt remain local. Executable installation/desktop shortcuts were not changed; the tested integration executable remains available separately. Earlier A-2 failures remain recorded as failures, rather than being relabelled as a clean migration of the originally expected library.
+
 ## Files / outstanding evidence
 
 This validation PR changes .github/workflows/test.yml, pnpm-workspace.yaml, scripts/qa-migration.cjs, docs/windows-handoff-validation.md and docs/on-device-checklist.md. B-1 changes are listed in docs/original-sources.md; B-2 in docs/preroll-review.md; B-3 in calibration/WORKFLOW.md on their respective branches/PRs. Logs, forensic scripts, backups, clips and private reports stay ignored and local; no private media or databases were pushed.
