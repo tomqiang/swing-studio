@@ -67,6 +67,12 @@ All seven IDs, owner-folder IDs and byte sizes match existing media. All **9/9 c
 
 Profile names were not recovered. A local thumbnail review groups records by original owner ID: group A has 4 files and 4 recovered records; group B has 5 files and 3 recovered records. The user must identify which group is 布布/一二 before constructing a usable restored library. The other two clips have no verified metadata and are retained without automatic reimport or fabricated dates/analysis. Recovery data, HTML preview and verification JSON remain local under the ignored recovery-review directory. No recovery SQL, user data or thumbnails were pushed. A consistent older backup could still improve completeness.
 
+### User-confirmed staged library
+
+The user confirmed A = 一二 and B = 布布. A new isolated restored-library directory now contains 4 registered clips for 一二 and 3 for 布布, each with one preserved historical analysis. Original owner IDs, video IDs and every recovered video column were retained exactly; all 7 media copies match verified SHA-256 hashes. Both unmatched files are separately preserved under unlinked-videos/布布, with no invented video rows.
+
+The staged library passes integrity_check and foreign_key_check; new source, evidence, outcomes and stage tables are empty, and new source_fps/source_id fields remain null. Packaged Windows Electron QA on a further copy opened and played all 7 clips, rendered both old analyses, switched the confirmed profiles and reloaded successfully with no page errors. Database comparison after QA confirmed all original video rows unchanged. These recovery artifacts remain local and ignored. Production database replacement and installation have **not** been performed.
+
 ## Files / outstanding evidence
 
 This validation PR changes .github/workflows/test.yml, pnpm-workspace.yaml, scripts/qa-migration.cjs, docs/windows-handoff-validation.md and docs/on-device-checklist.md. B-1 changes are listed in docs/original-sources.md; B-2 in docs/preroll-review.md; B-3 in calibration/WORKFLOW.md on their respective branches/PRs. Logs, forensic scripts, backups, clips and private reports stay ignored and local; no private media or databases were pushed.
