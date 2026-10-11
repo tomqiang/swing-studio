@@ -5,6 +5,19 @@ const os = require('node:os');
 const path = require('node:path');
 const { Store } = require('../store.cjs');
 const { PendingImports } = require('../pending-imports.cjs');
+test('source frame rate from the probe persists on the video row and survives restart', () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-fps-'));
+  let store=new Store(dir);
+  try {
+    const withFps=store.save(Buffer.from('fps-video'),'.mp4',{angle:'face',club:'7号铁',setup:'家中',source_fps:59.94});
+    const without=store.save(Buffer.from('plain-video'),'.mp4',{angle:'face',club:'7号铁',setup:'家中'});
+    assert.equal(store.get(withFps).source_fps,59.94);
+    assert.equal(store.get(without).source_fps,null);
+    store.close();store=new Store(dir);
+    assert.equal(store.get(withFps).source_fps,59.94);
+  } finally {store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('fixed profiles, ownership, saved files and remembered profile across restarts', () => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-store-'));
   let store=new Store(dir);
