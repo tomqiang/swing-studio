@@ -73,7 +73,10 @@ export function latestAttempts(attempts = []) {
     const prev = byVideo.get(attempt.video_id);
     if (!prev || String(attempt.created_at ?? '') >= String(prev.created_at ?? '')) byVideo.set(attempt.video_id, attempt);
   }
-  return [...byVideo.values()].sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')) || String(a.id).localeCompare(String(b.id)));
+  // Stable sort by created_at only: for equal timestamps the incoming order
+  // (insertion order from the store) decides, never the random UUID, so that
+  // "latest attempt" and session counting are deterministic.
+  return [...byVideo.values()].sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')));
 }
 
 // A session is evaluated on its first `sessionAttempts` counted swings, in
