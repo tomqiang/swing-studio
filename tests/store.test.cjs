@@ -122,3 +122,61 @@ test('legacy database without detection_reports migrates and fabricates no histo
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='detection_reports'").get().n,1);
   }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('shot outcomes save, persist, validate, isolate by user and die with their video',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-outcomes-'));let store=new Store(dir);
+  try{
+    const [alice,bob]=store.profiles();
+    const id=store.save(Buffer.from('swing'),'.mp4',{angle:'face',club:'7号铁'});
+    const other=store.save(Buffer.from('swing-2'),'.mp4',{angle:'face',club:'7号铁'});
+    assert.equal(store.getOutcome(id),null);
+    const saved=store.saveOutcome(id,{direction:'left',contact:'thin',carry_yards:110,carry_source:'visual_estimate'});
+    assert.equal(saved.direction,'left');assert.equal(saved.contact,'thin');assert.equal(saved.carry_yards,110);assert.equal(saved.carry_source,'visual_estimate');
+    // Upsert: same video, new values; created_at is kept, other video untouched.
+    const updated=store.saveOutcome(id,{direction:'straight',contact:'solid',carry_yards:128,carry_source:'launch_monitor'});
+    assert.equal(updated.carry_yards,128);assert.equal(updated.carry_source,'launch_monitor');assert.equal(updated.created_at,saved.created_at);assert.ok(updated.updated_at>=saved.updated_at);
+    assert.equal(store.getOutcome(other),null);
+    assert.deepEqual(store.listOutcomes().map(o=>o.video_id),[id]);
+    // Validation: every bad payload is rejected and leaves the good row intact.
+    for(const bad of [
+      {direction:'hook',contact:'solid'},
+      {direction:'left',contact:' topped '},
+      {direction:'left',contact:'top'},
+      {direction:'left',contact:'solid',carry_yards:0,carry_source:'launch_monitor'},
+      {direction:'left',contact:'solid',carry_yards:-5,carry_source:'launch_monitor'},
+      {direction:'left',contact:'solid',carry_yards:601,carry_source:'launch_monitor'},
+      {direction:'left',contact:'solid',carry_yards:110},
+      {direction:'left',contact:'solid',carry_yards:110,carry_source:'guess'},
+      'not-an-object',
+    ]) assert.throws(()=>store.saveOutcome(id,bad));
+    assert.equal(store.getOutcome(id).carry_yards,128);
+    // Carry without a number keeps no source behind.
+    const noCarry=store.saveOutcome(other,{direction:'right',contact:'fat'});
+    assert.equal(noCarry.carry_yards,null);assert.equal(noCarry.carry_source,null);
+    // Isolation: the other profile can neither read, write, clear nor list it.
+    store.selectProfile(bob.id);
+    assert.throws(()=>store.getOutcome(id),/找不到/);assert.throws(()=>store.saveOutcome(id,{direction:'left'}),/找不到/);assert.throws(()=>store.deleteOutcome(id),/找不到/);assert.deepEqual(store.listOutcomes(),[]);
+    store.selectProfile(alice.id);
+    // Restart: outcome is read back exactly, not shared with the other video.
+    store.close();store=new Store(dir);
+    const back=store.getOutcome(id);assert.equal(back.direction,'straight');assert.equal(back.carry_source,'launch_monitor');
+    assert.equal(store.getOutcome(other).direction,'right');
+    // Clearing an outcome keeps the video and its analysis.
+    store.update(other,{analysis:{version:'0.1.0',frames:[]}});
+    store.deleteOutcome(other);assert.equal(store.getOutcome(other),null);assert.equal(store.get(other).id,other);assert.deepEqual(store.get(other).analysis?JSON.parse(store.get(other).analysis):null,{version:'0.1.0',frames:[]});
+    // Deleting the video removes its outcome too.
+    store.delete(id);assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM shot_outcomes WHERE video_id=?').get(id).n,0);assert.throws(()=>store.getOutcome(id),/找不到/);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('legacy database without shot_outcomes migrates and invents no outcomes',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-outcomes-legacy-'));let store=new Store(dir);
+  try{
+    const id=store.save(Buffer.from('legacy'),'.mp4',{angle:'face'});store.close();
+    const {DatabaseSync}=require('node:sqlite');const raw=new DatabaseSync(path.join(dir,'studio.sqlite'));raw.exec('DROP TABLE shot_outcomes');raw.close();
+    store=new Store(dir);
+    assert.equal(store.getOutcome(id),null);assert.deepEqual(store.listOutcomes(),[]);
+    store.saveOutcome(id,{direction:'straight',contact:'solid',carry_yards:120,carry_source:'measured_course'});
+    assert.equal(store.getOutcome(id).carry_yards,120);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});

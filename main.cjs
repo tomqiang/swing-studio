@@ -99,6 +99,10 @@ app.whenReady().then(async () => {
     return store.save(Buffer.from(bytes), '.webm', metadata);
   });
   handle('update', (id, changes) => store.update(id, changes));
+  handle('outcome', id => store.getOutcome(id));
+  handle('outcomes', () => store.listOutcomes());
+  handle('save-outcome', (id, outcome) => store.saveOutcome(id, outcome));
+  handle('delete-outcome', id => store.deleteOutcome(id));
   handle('delete', async id => {
     const row = store.get(id), owner = store.needUser().id;
     const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['保留','删除'], defaultId: 0, cancelId: 0, title: '删除视频', message: `删除“${row.title}”及分析记录？`, detail: '只删除资料库副本，不会删除你导入前的原文件。' });

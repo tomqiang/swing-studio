@@ -35,6 +35,16 @@ class Store {
       config_json TEXT, detected_start REAL, detected_end REAL, before_at REAL, top_at REAL, impact_proxy_at REAL,
       quality REAL, wrist INTEGER, start_reason TEXT, end_reason TEXT,
       final_start REAL, final_end REAL, correction_json TEXT, created_at TEXT NOT NULL)`);
+    // Task 3: structured shot outcomes, one row per saved swing. Kept out of
+    // videos.notes / videos.analysis so action metrics and real results stay
+    // separate, linkable records. carry_source records how trustworthy a
+    // carry number is; only measured sources may enter carry statistics.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS shot_outcomes(
+      video_id TEXT PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      direction TEXT NOT NULL DEFAULT 'unknown', contact TEXT NOT NULL DEFAULT 'unknown',
+      carry_yards REAL, carry_source TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
     // Reuse matching legacy IDs so their video folders and analysis remain intact.
     const insert = this.db.prepare("INSERT OR IGNORE INTO users(id,name,salt,hash,hand) VALUES(?,?, '', '', 'right')");
     for (const name of PROFILE_NAMES) insert.run(randomUUID(), name);
@@ -172,7 +182,58 @@ class Store {
       this.db.prepare('UPDATE videos SET analysis=? WHERE id=?').run(json, id);
     }
   }
-  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
+  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
+  // --- Shot outcomes (Task 3) ----------------------------------------------
+  // Validate one outcome payload. A carry number is meaningless without its
+  // source, and a source without a number carries nothing, so the two are
+  // stored together or not at all. Invalid payloads throw before any write,
+  // so a rejected save can never leave a half-written row behind.
+  normalizeOutcome(outcome) {
+    if (!outcome || typeof outcome !== 'object') throw Error('缺少击球结果。');
+    const pick = (value, allowed, label) => {
+      const v = value === undefined || value === null || value === '' ? 'unknown' : value;
+      if (!allowed.includes(v)) throw Error(`无效的${label}。`);
+      return v;
+    };
+    const direction = pick(outcome.direction, OUTCOME_DIRECTIONS, '击球方向');
+    const contact = pick(outcome.contact, OUTCOME_CONTACTS, '触球质量');
+    let carry = outcome.carry_yards;
+    if (carry === undefined || carry === null || carry === '') carry = null;
+    else {
+      carry = Number(carry);
+      if (!Number.isFinite(carry) || carry <= 0 || carry > 600) throw Error('carry 距离须在 0–600 码之间。');
+    }
+    let source = outcome.carry_source;
+    if (source === undefined || source === null || source === '') source = null;
+    if (source !== null && !OUTCOME_CARRY_SOURCES.includes(source)) throw Error('无效的 carry 来源。');
+    if (carry !== null && source === null) throw Error('填写 carry 距离时必须选择来源（实测或目测）。');
+    if (carry === null) source = null;
+    return { direction, contact, carry_yards: carry, carry_source: source };
+  }
+  outcomeRow(row) { return row || null; }
+  getOutcome(videoId) {
+    this.get(videoId); // enforces ownership
+    return this.outcomeRow(this.db.prepare('SELECT video_id,direction,contact,carry_yards,carry_source,created_at,updated_at FROM shot_outcomes WHERE video_id=? AND user_id=?').get(String(videoId), this.needUser().id));
+  }
+  listOutcomes() {
+    return this.db.prepare('SELECT video_id,direction,contact,carry_yards,carry_source,created_at,updated_at FROM shot_outcomes WHERE user_id=?').all(this.needUser().id);
+  }
+  saveOutcome(videoId, outcome) {
+    const video = this.get(videoId); // enforces ownership
+    const o = this.normalizeOutcome(outcome), now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO shot_outcomes(video_id,user_id,direction,contact,carry_yards,carry_source,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(video_id) DO UPDATE SET direction=excluded.direction,contact=excluded.contact,carry_yards=excluded.carry_yards,carry_source=excluded.carry_source,updated_at=excluded.updated_at`)
+      .run(video.id, this.needUser().id, o.direction, o.contact, o.carry_yards, o.carry_source, now, now);
+    return this.getOutcome(videoId);
+  }
+  deleteOutcome(videoId) {
+    this.get(videoId); // enforces ownership
+    this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=? AND user_id=?').run(String(videoId), this.needUser().id);
+  }
   close() { this.db.close(); }
 }
-module.exports = { Store, MAX_VIDEO };
+const OUTCOME_DIRECTIONS = ['left', 'straight', 'right', 'unknown'];
+const OUTCOME_CONTACTS = ['solid', 'thin', 'fat', 'toe', 'heel', 'unknown'];
+const OUTCOME_CARRY_SOURCES = ['launch_monitor', 'measured_course', 'visual_estimate'];
+module.exports = { Store, MAX_VIDEO, OUTCOME_DIRECTIONS, OUTCOME_CONTACTS, OUTCOME_CARRY_SOURCES };
