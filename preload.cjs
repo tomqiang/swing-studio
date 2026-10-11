@@ -13,5 +13,5 @@ contextBridge.exposeInMainWorld('studio', {
   nextImport: () => invoke('next-import'), endImportQueue: () => invoke('end-import-queue'),
   commitImportBatch: (token,ranges,reports) => invoke('commit-import-batch',token,ranges,reports), processedFolder: () => invoke('processed-folder'),
   startPhone: data => invoke('phone-start',data), phoneStatus: () => invoke('phone-status'), importPhone: () => invoke('phone-import'), stopPhone: () => invoke('phone-stop'),
-  update: (id, data) => invoke('update', id, data), delete: id => invoke('delete', id), exportVideo: id => invoke('export', id), dataFolder: () => invoke('data-folder')
+  update: (id, data) => invoke('update', id, data), outcome: id => invoke('outcome', id), outcomes: () => invoke('outcomes'), saveOutcome: (id, data) => invoke('save-outcome', id, data), deleteOutcome: id => invoke('delete-outcome', id), delete: id => invoke('delete', id), exportVideo: id => invoke('export', id), dataFolder: () => invoke('data-folder')
 });

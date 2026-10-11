@@ -3,6 +3,7 @@ import { trimImport } from './trim-import.mjs';
 import { ANALYSIS_VERSION, MODEL, metrics, suggestMarkers, nearest, progressSummary, SETTLED_CONFIG, captureTimingFromChoice } from './analysis.mjs';
 import { swingInsights } from './insights.mjs';
 import { hoganChecks, studySources } from './hogan-rules.mjs';
+import { carryStats } from './shot-outcomes.mjs';
 import { detectView, angleName, knownView } from './view-detection.mjs';
 const $=id=>document.getElementById(id), api=window.studio;
 const referenceButton=document.createElement('button');referenceButton.id='reference';referenceButton.className='secondary';referenceButton.textContent='☆ 设为参考挥杆';$('export-video').before(referenceButton);
@@ -14,13 +15,13 @@ const shotStamp=v=>v.captured_at?'拍摄 '+stamp(v.captured_at):'拍摄时间未
 const localInput=d=>{if(!d)return '';const t=new Date(d);return new Date(t.getTime()-t.getTimezoneOffset()*60000).toISOString().slice(0,16);};
 const media=id=>`studio://app/media/${encodeURIComponent(id)}`;
 const fmt=(n,d=1)=>n==null||!Number.isFinite(n)?'—':n.toFixed(d);
-let user, profiles=[], switching=false, videos=[], pendingVideos=[], selected, page='capture', busy=false, worker, cancelled=false, toastTimer, comparePair;
+let user, profiles=[], switching=false, videos=[], outcomes=new Map(), pendingVideos=[], selected, page='capture', busy=false, worker, cancelled=false, toastTimer, comparePair;
 function toast(message,error=false){$('toast').textContent=message;$('toast').classList.toggle('error',error);$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000);}
 function on(id,event,fn){$(id).addEventListener(event,async e=>{try{await fn(e);}catch(err){console.error(err);toast(err.message,true);}});}
 function available(){if(busy||switching)throw Error('请先结束当前导入或分析。');}
 function pausePlayers(){['player','compare-a','compare-b'].forEach(id=>$(id).pause());}
 function showPage(next){available();pausePlayers();page=next;document.querySelectorAll('.page').forEach(el=>el.hidden=el.id!==`page-${next}`);document.querySelectorAll('[data-page]').forEach(el=>el.classList.toggle('active',el.dataset.page===next||(next==='analysis'||next==='compare')&&el.dataset.page==='library'));const titles={capture:['YOUR NEXT SWING','手机拍下，电脑看清。'],library:['YOUR SWING LIBRARY','每一次练习，都有迹可循。'],analysis:['SWING ANALYSIS',selected?.title||'动作分析'],compare:['SIDE BY SIDE','和过去的自己，同步挥杆。'],progress:['YOUR JOURNEY','先看见变化，再判断进步。']};$('page-kicker').textContent=titles[next][0];$('page-title').textContent=titles[next][1];if(next==='capture')renderHome();if(next==='library')renderLibrary();if(next==='progress')renderProgressGroups();}
-async function refresh(){[videos,pendingVideos]=await Promise.all([api.videos(),api.pendingImports()]);$('video-count').textContent=videos.length;if(selected)selected=videos.find(v=>v.id===selected.id);renderPending();}
+async function refresh(){[videos,pendingVideos]=await Promise.all([api.videos(),api.pendingImports()]);outcomes=new Map((await api.outcomes()).map(o=>[o.video_id,o]));$('video-count').textContent=videos.length;if(selected)selected=videos.find(v=>v.id===selected.id);renderPending();}
 function renderPending(){
   $('pending-imports').hidden=!pendingVideos.length;
   $('pending-count').textContent=`待处理 · ${pendingVideos.length} 个视频`;
@@ -28,7 +29,7 @@ function renderPending(){
 }
 on('pending-list','click',e=>{const b=e.target.closest('[data-review-import]');if(b)return importVideo(false,b.dataset.reviewImport);});
 async function enter(u){user=u;$('username').textContent=u.name;$('avatar').textContent=u.name[0];$('userhand').textContent='个人练习记录';$('user-select').value=u.id;await refresh();showPage('capture');$('startup-status').hidden=true;$('app').hidden=false;}
-function clearProfileView(){pausePlayers();selected=null;comparePair=null;videos=[];$('library-grid').replaceChildren();$('progress-content').replaceChildren();$('notes').value='';$('capture-title').value='';for(const id of ['player','compare-a','compare-b']){$(id).removeAttribute('src');$(id).load();}}
+function clearProfileView(){pausePlayers();selected=null;comparePair=null;videos=[];outcomes=new Map();$('library-grid').replaceChildren();$('progress-content').replaceChildren();$('notes').value='';$('capture-title').value='';for(const id of ['player','compare-a','compare-b']){$(id).removeAttribute('src');$(id).load();}}
 on('user-select','change',async()=>{
   const id=$('user-select').value;
   try{available();}catch(e){$('user-select').value=user.id;throw e;}
@@ -84,7 +85,13 @@ function renderAnalysis(){const a=selected.analysis;$('captured-at').value=local
   $('confirm-markers').textContent=a?.markers?.confirmed?'重新确认并计算':'确认三个时刻并计算指标';
   const candidates=videos.filter(v=>v.id!==selected.id&&knownView(selected.angle)&&v.angle===selected.angle&&v.club===selected.club&&(v.is_reference||v.setup===selected.setup)).sort((a,b)=>b.is_reference-a.is_reference);
   $('compare-select').innerHTML=candidates.length?candidates.map(v=>`<option value="${esc(v.id)}">${v.is_reference?'★ 参考 · ':''}${shotStamp(v)} · ${esc(v.title)}</option>`).join(''):'<option value="">还没有同条件的历史或参考视频</option>';$('open-compare').disabled=!candidates.length;
+  renderOutcome();
 }
+function renderOutcome(){if(!selected)return;const o=outcomes.get(selected.id);$('outcome-direction').value=o?.direction||'unknown';$('outcome-contact').value=o?.contact||'unknown';$('outcome-carry').value=o?.carry_yards??'';$('outcome-source').value=o?.carry_source||'';
+  const stats=carryStats(videos.map(v=>({...v,outcome:outcomes.get(v.id)||null})),selected.club);
+  $('outcome-stats').textContent=stats.enough?`${esc(selected.club)} 实测 carry 下限（最近 ${stats.count} 条实测的 25 分位）：${fmt(stats.floor,0)} 码${stats.excludedVisual?` · 另有 ${stats.excludedVisual} 条目测估计未计入`:''}`:`${esc(selected.club)} 实测样本不足：目前 ${stats.count} 条实测 carry，满 5 条才显示 carry 下限${stats.excludedVisual?` · 目测估计 ${stats.excludedVisual} 条只存档，不计入`:''}。`;}
+on('save-outcome','click',async()=>{available();const raw=$('outcome-carry').value.trim();const outcome={direction:$('outcome-direction').value,contact:$('outcome-contact').value,carry_yards:raw===''?null:+raw,carry_source:$('outcome-source').value||null};const saved=await api.saveOutcome(selected.id,outcome);outcomes.set(selected.id,saved);renderOutcome();toast('击球结果已保存。');});
+on('clear-outcome','click',async()=>{available();await api.deleteOutcome(selected.id);outcomes.delete(selected.id);renderOutcome();toast('击球结果已清除，视频和分析保留。');});
 on('reference','click',async()=>{available();await api.update(selected.id,{is_reference:!selected.is_reference});selected.is_reference=selected.is_reference?0:1;renderAnalysis();toast(selected.is_reference?'已设为参考挥杆；不会计入个人进步统计。':'已取消参考标记。');});
 on('player','loadedmetadata',()=>$('page-analysis').classList.toggle('portrait-video',$('player').videoHeight>$('player').videoWidth));
 on('fullscreen-video','click',async()=>{available();await document.querySelector('.play-stage').requestFullscreen();});
