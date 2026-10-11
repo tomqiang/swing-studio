@@ -235,7 +235,9 @@ function loadCalibrationData(dbPath, { userId = null } = {}) {
 
     const videos = {};
     if (tables.has('videos')) {
-      for (const v of rows(`SELECT id, source_start, analysis FROM videos WHERE 1=1${userFilter('user_id')}`, ...userArgs)) {
+      const columns = new Set(rows('PRAGMA table_info(videos)').map(c => c.name));
+      const sourceStart = columns.has('source_start') ? 'source_start' : 'NULL AS source_start';
+      for (const v of rows(`SELECT id, ${sourceStart}, analysis FROM videos WHERE 1=1${userFilter('user_id')}`, ...userArgs)) {
         let analysis = null;
         if (v.analysis) { try { analysis = JSON.parse(v.analysis); } catch { analysis = null; } }
         videos[v.id] = { source_start: num(v.source_start), analysis };

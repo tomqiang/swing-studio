@@ -30,3 +30,6 @@ B-3 基础测试 126/126 通过，0 skip。新增用例覆盖档案隔离、数�
 真实校准标注尚未提供，因此没有真实一致率报告，也没有将任何阶段标为 calibrated。磁盘上仍有原有剪辑，但旧库记录异常，详见交接报告；不能用自动恢复或自动标注伪装人工样本。
 
 改动文件：scripts/calibration-draft.cjs、scripts/calibration-eval.cjs、tests/calibration-draft.test.cjs、calibration/WORKFLOW.md、calibration/README.md、.gitignore。
+
+后续旧库兼容验证：关闭 App 后的新备份暴露 pre-trimming 表结构，评估器原文失败为 `Error: no such column: source_start`。读取时检查列，缺失偏移返回 null，不修改数据库；增加回归用例后 **127/127** 测试通过。A-10 对该备份的空 manifest 已成功输出四节无样本报告，保存在忽略的 calibration/local/empty-old-db-20261011.json。这只验证空样本兼容性，不表示旧视频记录恢复。
+

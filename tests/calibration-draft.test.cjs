@@ -1,6 +1,11 @@
 const{test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const{Store}=require('../store.cjs'),{generateDraft,finalizeDraft,writeNew}=require('../scripts/calibration-draft.cjs'),{validateManifest,evaluateCalibration}=require('../scripts/calibration-eval.cjs');
 const draft=()=>({kind:'calibration-draft',userId:'user',entries:[{videoId:'v',reviewStatus:'draft',systemProposal:{markers:{address:1,top:2,impact:3}},markers:{address:null,top:null,impact:null},settled:null,stage1:{},labeledBy:'',labeledAt:''}]});
+test('evaluator reads pre-trimming databases without inventing source offsets',()=>{
+  const {DatabaseSync}=require('node:sqlite'),{loadCalibrationData}=require('../scripts/calibration-eval.cjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-legacy-eval-')),file=path.join(dir,'old.sqlite');
+  try{const db=new DatabaseSync(file);db.exec("CREATE TABLE videos(id TEXT,user_id TEXT,analysis TEXT);INSERT INTO videos VALUES('v','owner',NULL)");db.close();const data=loadCalibrationData(file,{userId:'owner'});assert.deepEqual(data.videos.v,{source_start:null,analysis:null});assert.equal(evaluateCalibration({samples:[],...data}).samples,0);}finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
 test('draft generator reads only selected profile without modifying DB or inventing human labels',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-draft-')),s=new Store(dir);
   try{const first=s.needUser().id,id=s.save(Buffer.from('clip'),'.mp4',{angle:'dtl'});s.update(id,{analysis:{markers:{address:1,top:2,impact:3,settledAt:.2,confirmed:true}}});const bad=s.save(Buffer.from('clip'),'.mp4',{angle:'dtl'});s.db.prepare('UPDATE videos SET analysis=? WHERE id=?').run('{',bad);
