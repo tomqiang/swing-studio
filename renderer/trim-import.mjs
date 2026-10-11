@@ -1,6 +1,7 @@
 import { detectSwingRanges, DETECTION_VERSION, DETECTION_CONFIG } from './swing-detection.mjs';
 import { detectView, angleName } from './view-detection.mjs';
 import { automaticImportPlan } from './auto-import.mjs';
+import { withPreroll } from './clip-preroll.mjs';
 const $=id=>document.getElementById(id),api=window.studio;
 const clock=t=>`${Math.floor(t/60)}:${(t%60).toFixed(2).padStart(5,'0')}`;
 function seek(video,t){return new Promise((resolve,reject)=>{
@@ -49,8 +50,8 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
     };
   }
   function trackCorrection(candidate,field,to){
-    if(!candidate.detected)return;const from=candidate.detected[field];const list=candidate.corrections||(candidate.corrections=[]);
-    const prev=list.find(c=>c.field===field);
+    if(!candidate.detected)return;const list=candidate.corrections||(candidate.corrections=[]);const from=list.find(c=>c.field===field&&c.reason==='clip-preroll-media-1')?.to??candidate.detected[field];
+    const prev=list.find(c=>c.field===field&&c.reason.startsWith('manual_'));
     if(Math.abs(from-to)<.005){if(prev)list.splice(list.indexOf(prev),1);return;}
     if(prev){prev.to=to;prev.reason=field==='end'?'manual_end':'manual_start';}
     else list.push({field,from,to,reason:field==='end'?'manual_end':'manual_start'});
@@ -111,8 +112,8 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
       }
       if(closed)return;
       if(scanCancelled){$('trim-status').textContent='已停止自动识别，请手动选择起点和终点。';return;}
-      scannedFrames=frames;scanAspect=video.videoWidth/video.videoHeight;candidates=detectSwingRanges(frames,source.duration,video.videoWidth/video.videoHeight).map(r=>({...r,enabled:true,detected:{start:r.start,end:r.end,endReason:r.endReason},corrections:[]}));active=candidates.length?0:-1;renderCandidates();
-      if(candidates.length){setRange(candidates[0].start,candidates[0].end);await seek(video,candidates[0].start);const uncertain=candidates.filter(c=>['review','lowering'].includes(c.endReason)).length;$('trim-status').textContent=`找到 ${candidates.length} 段可能的挥杆；收杆稳定后保留约 0.25 秒。${uncertain?`${uncertain} 段终点依据不足或按放松动作估计，请回放收杆核对。`:''}已全部勾选，请逐段预览后保存。`;}
+      scannedFrames=frames;scanAspect=video.videoWidth/video.videoHeight;candidates=detectSwingRanges(frames,source.duration,video.videoWidth/video.videoHeight).map(withPreroll);active=candidates.length?0:-1;renderCandidates();
+      if(candidates.length){setRange(candidates[0].start,candidates[0].end);await seek(video,candidates[0].start);const uncertain=candidates.filter(c=>['review','lowering'].includes(c.endReason)).length;$('trim-status').textContent=`找到 ${candidates.length} 段可能的挥杆；起杆前尽量保留 1.5 媒体秒（慢动作不等于真实秒，原片过短无法补齐）；收杆稳定后保留约 0.25 秒。${uncertain?`${uncertain} 段终点依据不足或按放松动作估计，请回放收杆核对。`:''}已全部勾选，请逐段预览后保存。`;}
       else{await seek(video,oldTime);$('trim-status').textContent='没有找到可靠的挥杆候选。请拖动进度条，手动标记起点与终点。';}
     }catch(e){failure=e.message;if(!closed)$('trim-status').textContent=`${e.message} 仍可手动选择片段。`;}
     finally{worker?.terminate();worker=null;scanning=false;if(!closed){$('trim-progress').hidden=true;$('trim-scrub').value=String(video.currentTime);controls();renderView();}}
