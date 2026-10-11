@@ -45,6 +45,32 @@ class Store {
       direction TEXT NOT NULL DEFAULT 'unknown', contact TEXT NOT NULL DEFAULT 'unknown',
       carry_yards REAL, carry_source TEXT,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    // Task 4: focus stage (Stage 1). practice_sessions are explicit,
+    // user-created practice groupings — never inferred from batch_id, date
+    // or import order. focus_attempts are append-only manual-confirmation
+    // records; a correction is a new attempt superseding the old one.
+    // focus_stage_states holds one current state per user per stage, and a
+    // cleared stage is never re-locked (regression is a flag, not a state).
+    this.db.exec(`CREATE TABLE IF NOT EXISTS practice_sessions(
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+      started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL DEFAULT 'open');
+      CREATE TABLE IF NOT EXISTS focus_stage_states(
+      user_id TEXT NOT NULL REFERENCES users(id), stage_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active', rule_version TEXT,
+      consecutive_passed_sessions INTEGER NOT NULL DEFAULT 0,
+      regression_flag INTEGER NOT NULL DEFAULT 0, last_session_id TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY(user_id, stage_id));
+      CREATE TABLE IF NOT EXISTS focus_attempts(
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+      stage_id TEXT NOT NULL, rule_version TEXT,
+      session_id TEXT REFERENCES practice_sessions(id),
+      video_id TEXT REFERENCES videos(id),
+      verdict TEXT NOT NULL, reason_code TEXT NOT NULL,
+      keyframe_time REAL, keyframe_method TEXT,
+      check_performed TEXT, position_result TEXT,
+      source TEXT NOT NULL DEFAULT 'manual_confirm',
+      supersedes_attempt_id TEXT, created_at TEXT NOT NULL)`);
     // Reuse matching legacy IDs so their video folders and analysis remain intact.
     const insert = this.db.prepare("INSERT OR IGNORE INTO users(id,name,salt,hash,hand) VALUES(?,?, '', '', 'right')");
     for (const name of PROFILE_NAMES) insert.run(randomUUID(), name);
@@ -182,7 +208,7 @@ class Store {
       this.db.prepare('UPDATE videos SET analysis=? WHERE id=?').run(json, id);
     }
   }
-  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
+  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('UPDATE focus_attempts SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
   // --- Shot outcomes (Task 3) ----------------------------------------------
   // Validate one outcome payload. A carry number is meaningless without its
   // source, and a source without a number carries nothing, so the two are
@@ -231,9 +257,142 @@ class Store {
     this.get(videoId); // enforces ownership
     this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=? AND user_id=?').run(String(videoId), this.needUser().id);
   }
+  // --- Focus stage (Task 4) -------------------------------------------------
+  // Persistence + the transactional session close. The verdict/session/stage
+  // rules themselves live in renderer/focus-stage.mjs; the constants and the
+  // advance logic below mirror that module exactly and are pinned to the
+  // same scenarios by tests on both sides.
+  focusStageRow(stageId) {
+    if (!FOCUS_STAGE_IDS.includes(stageId)) throw Error('未知的焦点阶段。');
+    return this.db.prepare('SELECT * FROM focus_stage_states WHERE user_id=? AND stage_id=?').get(this.needUser().id, stageId) || null;
+  }
+  getFocusStageState(stageId = FOCUS_STAGE_IDS[0]) {
+    const row = this.focusStageRow(stageId);
+    if (row) return row;
+    // Synthesized default, not a fabricated record: the row is only written
+    // once the user actually records an attempt or closes a session.
+    return { user_id: this.needUser().id, stage_id: stageId, status: 'active', rule_version: FOCUS_RULE_VERSION, consecutive_passed_sessions: 0, regression_flag: 0, last_session_id: null, created_at: null, updated_at: null };
+  }
+  ensureFocusStageState(stageId) {
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO focus_stage_states(user_id,stage_id,status,rule_version,consecutive_passed_sessions,regression_flag,last_session_id,created_at,updated_at)
+      VALUES(?,?,'active',?,0,0,NULL,?,?) ON CONFLICT(user_id,stage_id) DO NOTHING`).run(this.needUser().id, stageId, FOCUS_RULE_VERSION, now, now);
+    return this.focusStageRow(stageId);
+  }
+  createPracticeSession() {
+    const open = this.openPracticeSession();
+    if (open) return open;
+    const id = randomUUID(), now = new Date().toISOString();
+    this.db.prepare('INSERT INTO practice_sessions(id,user_id,started_at,ended_at,status) VALUES(?,?,?,NULL,?)').run(id, this.needUser().id, now, 'open');
+    return this.practiceSession(id);
+  }
+  openPracticeSession() {
+    return this.db.prepare("SELECT * FROM practice_sessions WHERE user_id=? AND status='open' ORDER BY started_at DESC LIMIT 1").get(this.needUser().id) || null;
+  }
+  practiceSession(id) {
+    const row = this.db.prepare('SELECT * FROM practice_sessions WHERE id=? AND user_id=?').get(String(id), this.needUser().id);
+    if (!row) throw Error('找不到这次练习。');
+    return row;
+  }
+  focusAttempts(sessionId) {
+    this.practiceSession(sessionId); // enforces ownership
+    return this.db.prepare('SELECT * FROM focus_attempts WHERE session_id=? AND user_id=? ORDER BY created_at,id').all(String(sessionId), this.needUser().id);
+  }
+  addFocusAttempt(attempt) {
+    if (!attempt || typeof attempt !== 'object') throw Error('缺少阶段检查记录。');
+    const stageId = attempt.stageId || FOCUS_STAGE_IDS[0];
+    if (!FOCUS_STAGE_IDS.includes(stageId)) throw Error('未知的焦点阶段。');
+    const session = this.practiceSession(attempt.sessionId);
+    if (session.status !== 'open') throw Error('这次练习已经关闭，不能再加入记录。');
+    const video = this.get(attempt.videoId); // enforces ownership
+    if (!FOCUS_VERDICTS.includes(attempt.verdict)) throw Error('无效的阶段判定。');
+    if (!FOCUS_REASONS.includes(attempt.reasonCode)) throw Error('无效的判定原因。');
+    const checkPerformed = attempt.checkPerformed ?? null;
+    if (checkPerformed !== null && !FOCUS_CHECK_VALUES.includes(checkPerformed)) throw Error('无效的停顿检查选项。');
+    const positionResult = attempt.positionResult ?? null;
+    if (positionResult !== null && !FOCUS_POSITION_VALUES.includes(positionResult)) throw Error('无效的杆头杆面选项。');
+    const source = attempt.source || 'manual_confirm';
+    if (source !== 'manual_confirm') throw Error('阶段判定目前只接受人工确认。');
+    const keyframeTime = attempt.keyframeTime === undefined || attempt.keyframeTime === null ? null : Number(attempt.keyframeTime);
+    if (keyframeTime !== null && !Number.isFinite(keyframeTime)) throw Error('关键帧时间无效。');
+    let supersedes = null;
+    if (attempt.supersedesAttemptId) {
+      const old = this.db.prepare('SELECT * FROM focus_attempts WHERE id=? AND user_id=?').get(String(attempt.supersedesAttemptId), this.needUser().id);
+      if (!old || old.session_id !== session.id || old.video_id !== video.id || old.stage_id !== stageId) throw Error('要纠正的记录不存在或不属于这一杆。');
+      if (this.db.prepare('SELECT id FROM focus_attempts WHERE supersedes_attempt_id=?').get(old.id)) throw Error('这条记录已经被纠正过了。');
+      supersedes = old.id;
+    }
+    const id = randomUUID(), now = new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.ensureFocusStageState(stageId);
+      this.db.prepare(`INSERT INTO focus_attempts(id,user_id,stage_id,rule_version,session_id,video_id,verdict,reason_code,keyframe_time,keyframe_method,check_performed,position_result,source,supersedes_attempt_id,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, this.needUser().id, stageId, text(attempt.ruleVersion, 64) || FOCUS_RULE_VERSION, session.id, video.id,
+        attempt.verdict, attempt.reasonCode, keyframeTime, text(attempt.keyframeMethod, 64) || null, checkPerformed, positionResult, source, supersedes, now);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return this.db.prepare('SELECT * FROM focus_attempts WHERE id=?').get(id);
+  }
+  // Mirror of latestAttempts() in renderer/focus-stage.mjs.
+  latestFocusAttempts(attempts) {
+    const superseded = new Set(attempts.map(a => a.supersedes_attempt_id).filter(Boolean));
+    const byVideo = new Map();
+    for (const attempt of attempts) {
+      if (superseded.has(attempt.id)) continue;
+      const prev = byVideo.get(attempt.video_id);
+      if (!prev || String(attempt.created_at) >= String(prev.created_at)) byVideo.set(attempt.video_id, attempt);
+    }
+    return [...byVideo.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)));
+  }
+  // Close a session and advance the stage in ONE transaction: a session is
+  // never half-closed, and the stage streak never moves without its session.
+  // Fewer than 3 counted swings refuses the close and changes nothing.
+  closePracticeSession(sessionId) {
+    const session = this.practiceSession(sessionId);
+    if (session.status !== 'open') throw Error('这次练习已经关闭。');
+    const stageId = FOCUS_STAGE_IDS[0];
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const attempts = this.db.prepare('SELECT * FROM focus_attempts WHERE session_id=? AND user_id=? ORDER BY created_at,id').all(session.id, this.needUser().id);
+      const counted = this.latestFocusAttempts(attempts).slice(0, FOCUS_SESSION_ATTEMPTS);
+      if (counted.length < FOCUS_SESSION_ATTEMPTS) throw Error(`本次练习还差 ${FOCUS_SESSION_ATTEMPTS - counted.length} 杆才满 ${FOCUS_SESSION_ATTEMPTS} 杆，保持打开。`);
+      const passes = counted.filter(a => a.verdict === 'PASS').length;
+      const status = passes >= FOCUS_SESSION_PASS_COUNT ? 'passed' : 'failed';
+      const now = new Date().toISOString();
+      this.db.prepare('UPDATE practice_sessions SET status=?,ended_at=? WHERE id=?').run(status, now, session.id);
+      let state = this.ensureFocusStageState(stageId);
+      // Mirror of advanceStage() in renderer/focus-stage.mjs.
+      if (state.status === 'cleared') {
+        if (status === 'failed' && !state.regression_flag) {
+          this.db.prepare('UPDATE focus_stage_states SET regression_flag=1,last_session_id=?,updated_at=? WHERE user_id=? AND stage_id=?').run(session.id, now, this.needUser().id, stageId);
+        } else {
+          this.db.prepare('UPDATE focus_stage_states SET last_session_id=?,updated_at=? WHERE user_id=? AND stage_id=?').run(session.id, now, this.needUser().id, stageId);
+        }
+      } else if (status === 'passed') {
+        const streak = state.consecutive_passed_sessions + 1;
+        this.db.prepare('UPDATE focus_stage_states SET consecutive_passed_sessions=?,status=?,last_session_id=?,updated_at=? WHERE user_id=? AND stage_id=?')
+          .run(streak, streak >= FOCUS_SESSIONS_TO_CLEAR ? 'cleared' : 'active', session.id, now, this.needUser().id, stageId);
+      } else {
+        this.db.prepare('UPDATE focus_stage_states SET consecutive_passed_sessions=0,last_session_id=?,updated_at=? WHERE user_id=? AND stage_id=?').run(session.id, now, this.needUser().id, stageId);
+      }
+      this.db.exec('COMMIT');
+      return { session: this.practiceSession(session.id), evaluation: { status, counted: counted.length, passes, verdicts: counted.map(a => a.verdict) }, state: this.focusStageRow(stageId) };
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
   close() { this.db.close(); }
 }
 const OUTCOME_DIRECTIONS = ['left', 'straight', 'right', 'unknown'];
 const OUTCOME_CONTACTS = ['solid', 'thin', 'fat', 'toe', 'heel', 'unknown'];
 const OUTCOME_CARRY_SOURCES = ['launch_monitor', 'measured_course', 'visual_estimate'];
-module.exports = { Store, MAX_VIDEO, OUTCOME_DIRECTIONS, OUTCOME_CONTACTS, OUTCOME_CARRY_SOURCES };
+// Focus stage mirrors of renderer/focus-stage.mjs (STAGE1_CONFIG). Stage 1
+// is the only defined stage; do not invent further stages here.
+const FOCUS_STAGE_IDS = ['stage1-waist-takeaway'];
+const FOCUS_RULE_VERSION = 'focus-stage-1';
+const FOCUS_VERDICTS = ['PASS', 'FAIL', 'UNCERTAIN'];
+const FOCUS_REASONS = ['OK', 'CLUBHEAD_INSIDE', 'CLUBFACE_SKY', 'CHECK_NOT_PERFORMED', 'KEYFRAME_UNCLEAR', 'WRONG_ANGLE', 'FPS_OR_TIMEBASE_INSUFFICIENT', 'MARKERS_UNCONFIRMED'];
+const FOCUS_CHECK_VALUES = ['done', 'not_done', 'unclear'];
+const FOCUS_POSITION_VALUES = ['outside_ok', 'clubhead_inside', 'clubface_sky', 'unclear'];
+const FOCUS_SESSION_ATTEMPTS = 3;
+const FOCUS_SESSION_PASS_COUNT = 2;
+const FOCUS_SESSIONS_TO_CLEAR = 2;
+module.exports = { Store, MAX_VIDEO, OUTCOME_DIRECTIONS, OUTCOME_CONTACTS, OUTCOME_CARRY_SOURCES, FOCUS_STAGE_IDS, FOCUS_VERDICTS, FOCUS_REASONS };

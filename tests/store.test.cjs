@@ -180,3 +180,106 @@ test('legacy database without shot_outcomes migrates and invents no outcomes',()
     assert.equal(store.getOutcome(id).carry_yards,120);
   }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+const attemptPayload=(sessionId,videoId,verdict,reason='OK',extra={})=>({sessionId,videoId,verdict,reasonCode:reason,keyframeTime:0.83,keyframeMethod:'lead-wrist-hip-height-1',checkPerformed:'done',positionResult:verdict==='PASS'?'outside_ok':verdict==='FAIL'?'clubface_sky':'unclear',...extra});
+
+test('focus stage: sessions, attempts, supersede chain, close rules and clear without re-lock',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-focus-'));let store=new Store(dir);
+  try{
+    const aliceId=store.profiles()[0].id;store.selectProfile(aliceId);
+    const v1=store.save(Buffer.from('s1'),'.mp4',{angle:'dtl'}),v2=store.save(Buffer.from('s2'),'.mp4',{angle:'dtl'}),v3=store.save(Buffer.from('s3'),'.mp4',{angle:'dtl'});
+    // No session and no stage progress exist until the user creates one.
+    assert.equal(store.openPracticeSession(),null);
+    assert.deepEqual(store.getFocusStageState(),{user_id:aliceId,stage_id:'stage1-waist-takeaway',status:'active',rule_version:'focus-stage-1',consecutive_passed_sessions:0,regression_flag:0,last_session_id:null,created_at:null,updated_at:null});
+    const s1=store.createPracticeSession();
+    assert.equal(store.createPracticeSession().id,s1.id); // reuses the open session
+    store.addFocusAttempt(attemptPayload(s1.id,v1,'PASS'));
+    store.addFocusAttempt(attemptPayload(s1.id,v2,'PASS'));
+    store.addFocusAttempt(attemptPayload(s1.id,v3,'UNCERTAIN','KEYFRAME_UNCLEAR'));
+    const closed1=store.closePracticeSession(s1.id);
+    assert.equal(closed1.evaluation.status,'passed');
+    assert.equal(closed1.state.consecutive_passed_sessions,1);assert.equal(closed1.state.status,'active');
+    assert.equal(store.practiceSession(s1.id).status,'passed');
+    assert.throws(()=>store.closePracticeSession(s1.id),/已经关闭/);
+    // Session 2: the first verdict for v1 is corrected by a superseding
+    // record; session evaluation counts the correction, the old row remains.
+    const s2=store.createPracticeSession();
+    const wrong=store.addFocusAttempt(attemptPayload(s2.id,v1,'FAIL','CLUBFACE_SKY'));
+    store.addFocusAttempt(attemptPayload(s2.id,v1,'PASS','OK',{supersedesAttemptId:wrong.id}));
+    store.addFocusAttempt(attemptPayload(s2.id,v2,'PASS'));
+    store.addFocusAttempt(attemptPayload(s2.id,v3,'FAIL','CLUBHEAD_INSIDE',{positionResult:'clubhead_inside'}));
+    const all=store.focusAttempts(s2.id);
+    assert.equal(all.length,4);
+    assert.equal(all.find(a=>a.id===wrong.id).verdict,'FAIL'); // untouched
+    const closed2=store.closePracticeSession(s2.id);
+    assert.equal(closed2.evaluation.status,'passed');assert.deepEqual(closed2.evaluation.verdicts,['PASS','PASS','FAIL']);
+    assert.equal(closed2.state.status,'cleared');assert.equal(closed2.state.consecutive_passed_sessions,2);
+    // Session 3 fails after clearing: regression flag only, still cleared.
+    const s3=store.createPracticeSession();
+    for(const v of [v1,v2,v3]) store.addFocusAttempt(attemptPayload(s3.id,v,'FAIL','CLUBFACE_SKY'));
+    const closed3=store.closePracticeSession(s3.id);
+    assert.equal(closed3.evaluation.status,'failed');
+    assert.equal(closed3.state.status,'cleared');assert.equal(closed3.state.regression_flag,1);
+    // Closing with fewer than 3 counted swings refuses and changes nothing.
+    const s4=store.createPracticeSession();
+    store.addFocusAttempt(attemptPayload(s4.id,v1,'PASS'));
+    store.addFocusAttempt(attemptPayload(s4.id,v2,'PASS'));
+    assert.throws(()=>store.closePracticeSession(s4.id),/还差 1 杆/);
+    assert.equal(store.practiceSession(s4.id).status,'open');
+    assert.equal(store.getFocusStageState().last_session_id,s3.id);
+    // Validation: unknown stage, bad verdict/source, double supersede.
+    assert.throws(()=>store.addFocusAttempt(attemptPayload(s4.id,v3,'PASS','OK',{stageId:'stage-9'})),/未知的焦点阶段/);
+    assert.throws(()=>store.addFocusAttempt(attemptPayload(s4.id,v3,'MAYBE')),/无效/);
+    assert.throws(()=>store.addFocusAttempt(attemptPayload(s4.id,v3,'PASS','OK',{source:'ai'})),/人工确认/);
+    const first=store.focusAttempts(s4.id).find(a=>a.video_id===v1);
+    store.addFocusAttempt(attemptPayload(s4.id,v1,'UNCERTAIN','KEYFRAME_UNCLEAR',{supersedesAttemptId:first.id}));
+    assert.throws(()=>store.addFocusAttempt(attemptPayload(s4.id,v1,'PASS','OK',{supersedesAttemptId:first.id})),/已经被纠正/);
+    // Restart: stage state, sessions and the immutable attempt log persist.
+    store.close();store=new Store(dir);
+    const state=store.getFocusStageState();
+    assert.equal(state.status,'cleared');assert.equal(state.regression_flag,1);
+    assert.equal(store.focusAttempts(s2.id).length,4);
+    assert.equal(store.openPracticeSession().id,s4.id);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('focus stage: users are isolated and sharing a batch_id never auto-groups swings',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-focus-iso-'));const store=new Store(dir);
+  try{
+    const [alice,bob]=store.profiles();
+    const a1=store.save(Buffer.from('a1'),'.mp4',{angle:'dtl'}),a2=store.save(Buffer.from('a2'),'.mp4',{angle:'dtl'});
+    // Same import batch on two videos: no practice session, no attempts,
+    // no stage progress may appear without an explicit user action.
+    store.db.prepare('UPDATE videos SET batch_id=? WHERE id IN (?,?)').run('batch-1',a1,a2);
+    assert.equal(store.openPracticeSession(),null);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM practice_sessions').get().n,0);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM focus_attempts').get().n,0);
+    const session=store.createPracticeSession();
+    store.addFocusAttempt(attemptPayload(session.id,a1,'PASS'));
+    store.selectProfile(bob.id);
+    const b1=store.save(Buffer.from('b1'),'.mp4',{angle:'dtl'});
+    assert.equal(store.openPracticeSession(),null);
+    assert.throws(()=>store.focusAttempts(session.id),/找不到这次练习/);
+    assert.throws(()=>store.closePracticeSession(session.id),/找不到这次练习/);
+    assert.throws(()=>store.addFocusAttempt(attemptPayload(session.id,b1,'PASS')),/找不到这次练习/);
+    assert.equal(store.getFocusStageState().consecutive_passed_sessions,0); // independent state
+    store.selectProfile(alice.id);
+    assert.equal(store.openPracticeSession().id,session.id);
+    assert.equal(store.focusAttempts(session.id).length,1);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('legacy database without focus tables migrates empty and fabricates no stage history',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-focus-legacy-'));let store=new Store(dir);
+  try{
+    const id=store.save(Buffer.from('legacy'),'.mp4',{angle:'face'});store.close();
+    const {DatabaseSync}=require('node:sqlite');const raw=new DatabaseSync(path.join(dir,'studio.sqlite'));raw.exec('DROP TABLE focus_attempts');raw.exec('DROP TABLE focus_stage_states');raw.exec('DROP TABLE practice_sessions');raw.close();
+    store=new Store(dir);
+    assert.equal(store.openPracticeSession(),null);
+    assert.equal(store.getFocusStageState().status,'active');
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM focus_attempts').get().n,0);
+    const s=store.createPracticeSession();
+    store.addFocusAttempt(attemptPayload(s.id,id,'UNCERTAIN','WRONG_ANGLE'));
+    assert.equal(store.focusAttempts(s.id).length,1);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});

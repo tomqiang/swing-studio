@@ -1,9 +1,10 @@
 import { receivePhone } from './phone-import.mjs';
 import { trimImport } from './trim-import.mjs';
-import { ANALYSIS_VERSION, MODEL, metrics, suggestMarkers, nearest, progressSummary, SETTLED_CONFIG, captureTimingFromChoice } from './analysis.mjs';
+import { ANALYSIS_VERSION, MODEL, metrics, suggestMarkers, nearest, progressSummary, SETTLED_CONFIG, captureTimingFromChoice, findWaistKeyframe, normalizeCaptureTiming } from './analysis.mjs';
 import { swingInsights } from './insights.mjs';
 import { hoganChecks, studySources } from './hogan-rules.mjs';
 import { carryStats } from './shot-outcomes.mjs';
+import { STAGE1_CONFIG, FOCUS_STAGE_VERSION, deriveVerdict, latestAttempts } from './focus-stage.mjs';
 import { detectView, angleName, knownView } from './view-detection.mjs';
 const $=id=>document.getElementById(id), api=window.studio;
 const referenceButton=document.createElement('button');referenceButton.id='reference';referenceButton.className='secondary';referenceButton.textContent='☆ 设为参考挥杆';$('export-video').before(referenceButton);
@@ -16,6 +17,7 @@ const localInput=d=>{if(!d)return '';const t=new Date(d);return new Date(t.getTi
 const media=id=>`studio://app/media/${encodeURIComponent(id)}`;
 const fmt=(n,d=1)=>n==null||!Number.isFinite(n)?'—':n.toFixed(d);
 let user, profiles=[], switching=false, videos=[], outcomes=new Map(), pendingVideos=[], selected, page='capture', busy=false, worker, cancelled=false, toastTimer, comparePair;
+let stageState=null, stageSession=null, stageAttempts=[], stageKeyframe=null;
 function toast(message,error=false){$('toast').textContent=message;$('toast').classList.toggle('error',error);$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000);}
 function on(id,event,fn){$(id).addEventListener(event,async e=>{try{await fn(e);}catch(err){console.error(err);toast(err.message,true);}});}
 function available(){if(busy||switching)throw Error('请先结束当前导入或分析。');}
@@ -29,7 +31,7 @@ function renderPending(){
 }
 on('pending-list','click',e=>{const b=e.target.closest('[data-review-import]');if(b)return importVideo(false,b.dataset.reviewImport);});
 async function enter(u){user=u;$('username').textContent=u.name;$('avatar').textContent=u.name[0];$('userhand').textContent='个人练习记录';$('user-select').value=u.id;await refresh();showPage('capture');$('startup-status').hidden=true;$('app').hidden=false;}
-function clearProfileView(){pausePlayers();selected=null;comparePair=null;videos=[];outcomes=new Map();$('library-grid').replaceChildren();$('progress-content').replaceChildren();$('notes').value='';$('capture-title').value='';for(const id of ['player','compare-a','compare-b']){$(id).removeAttribute('src');$(id).load();}}
+function clearProfileView(){pausePlayers();selected=null;comparePair=null;videos=[];outcomes=new Map();stageState=null;stageSession=null;stageAttempts=[];stageKeyframe=null;$('library-grid').replaceChildren();$('progress-content').replaceChildren();$('notes').value='';$('capture-title').value='';for(const id of ['player','compare-a','compare-b']){$(id).removeAttribute('src');$(id).load();}}
 on('user-select','change',async()=>{
   const id=$('user-select').value;
   try{available();}catch(e){$('user-select').value=user.id;throw e;}
@@ -65,7 +67,7 @@ on('import','click',()=>importVideo());on('library-import','click',()=>importVid
 function renderLibrary(){const list=videos.filter(v=>(!$('filter-angle').value||v.angle===$('filter-angle').value)&&(!$('filter-status').value||($('filter-status').value==='reference'?v.is_reference:$('filter-status').value==='analyzed'?!!v.analysis:!v.analysis))).sort((a,b)=>b.is_reference-a.is_reference);$('library-grid').innerHTML=list.length?list.map(v=>`<button class="video-card" data-video="${esc(v.id)}"><div class="thumb">${v.thumbnail?`<img src="studio://app/thumbnail/${encodeURIComponent(v.id)}" loading="lazy" alt="${esc(v.title)}">`:`<video src="${media(v.id)}#t=0.1" muted preload="metadata"></video>`}<span class="badge">${angleName(v.angle)}</span></div><div class="card-info"><h3>${v.is_reference?'★ ':''}${esc(v.title)}</h3><p>${esc(v.club)} · ${esc(v.setup)}</p><div class="card-bottom"><span>${shotStamp(v)}</span><span>${v.is_reference?'参考挥杆':v.analysis?.markers?.confirmed?'已确认分析':v.analysis?'待确认关键时刻':'待分析'} ↗</span></div></div></button>`).join(''):'<div class="empty"><h2>把第一段挥杆留在这里</h2><p>导入手机或电脑中的视频，开始建立你的动作档案。</p></div>';$('library-grid').querySelectorAll('[data-video]').forEach(b=>b.onclick=()=>openVideo(b.dataset.video).catch(e=>toast(e.message,true)));}
 on('filter-angle','change',renderLibrary);on('filter-status','change',renderLibrary);on('back-library','click',()=>showPage('library'));
 function loadVideo(el,url){return new Promise((resolve,reject)=>{const done=()=>{cleanup();resolve();},fail=()=>{cleanup();reject(Error('无法解码这个视频。请使用 H.264 MP4 或 WebM 格式；原片已保留在资料库。'));};const timer=setTimeout(fail,15000);const cleanup=()=>{clearTimeout(timer);el.removeEventListener('loadeddata',done);el.removeEventListener('error',fail);};el.addEventListener('loadeddata',done);el.addEventListener('error',fail);el.src=url;el.load();});}
-async function openVideo(id){available();selected=videos.find(v=>v.id===id);if(!selected)throw Error('找不到视频。');showPage('analysis');$('notes').value=selected.notes||'';renderAnalysis();try{await loadVideo($('player'),media(id));$('clip-start').value=selected.analysis?.clip.start??0;const duration=selected.duration||$('player').duration;if(!Number.isFinite(duration)){$('player').currentTime=1e6;await new Promise(r=>$('player').addEventListener('seeked',r,{once:true}));$('player').currentTime=0;}$('clip-end').value=selected.analysis?.clip.end??Math.min(10,selected.duration||$('player').duration).toFixed(2);$('player').playbackRate=+$('speed').value;}catch(e){$('analysis-status').textContent=e.message;toast(e.message,true);}}
+async function openVideo(id){available();selected=videos.find(v=>v.id===id);if(!selected)throw Error('找不到视频。');showPage('analysis');$('notes').value=selected.notes||'';renderAnalysis();renderStage();try{await loadVideo($('player'),media(id));$('clip-start').value=selected.analysis?.clip.start??0;const duration=selected.duration||$('player').duration;if(!Number.isFinite(duration)){$('player').currentTime=1e6;await new Promise(r=>$('player').addEventListener('seeked',r,{once:true}));$('player').currentTime=0;}$('clip-end').value=selected.analysis?.clip.end??Math.min(10,selected.duration||$('player').duration).toFixed(2);$('player').playbackRate=+$('speed').value;}catch(e){$('analysis-status').textContent=e.message;toast(e.message,true);}}
 function metricHTML(title,value,unit,note){return `<div class="metric"><label>${title}</label><strong>${value}<span class="caption"> ${unit}</span></strong><small>${note}</small></div>`;}
 const FREEZE_REASON_TEXT={NO_SETTLED_WINDOW:'起杆前没有找到持续静止段。',CLIP_STARTS_DURING_SETTLE:'片段开始时已经站定，站定起点被截断。',INSUFFICIENT_PREROLL:'起杆前持续静止的时间太短。',POSE_GAP:'静止段中有较长的姿态缺失。',TIMEBASE_UNKNOWN:'时间基线未确认，无法换算真实时长。',MARKERS_UNCONFIRMED:'确认关键时刻后才计算。',ORDER_INVALID:'站定点不早于起杆时刻。'};
 function freezeNote(a,m){if(m?.freezeDuration!=null)return '从站定完成到起杆离位的真实时长；只记录时长，不判断长短。';return FREEZE_REASON_TEXT[m?.freezeReason]||'暂时无法测量冻结时长。';}
@@ -92,6 +94,60 @@ function renderOutcome(){if(!selected)return;const o=outcomes.get(selected.id);$
   $('outcome-stats').textContent=stats.enough?`${esc(selected.club)} 实测 carry 下限（最近 ${stats.count} 条实测的 25 分位）：${fmt(stats.floor,0)} 码${stats.excludedVisual?` · 另有 ${stats.excludedVisual} 条目测估计未计入`:''}`:`${esc(selected.club)} 实测样本不足：目前 ${stats.count} 条实测 carry，满 5 条才显示 carry 下限${stats.excludedVisual?` · 目测估计 ${stats.excludedVisual} 条只存档，不计入`:''}。`;}
 on('save-outcome','click',async()=>{available();const raw=$('outcome-carry').value.trim();const outcome={direction:$('outcome-direction').value,contact:$('outcome-contact').value,carry_yards:raw===''?null:+raw,carry_source:$('outcome-source').value||null};const saved=await api.saveOutcome(selected.id,outcome);outcomes.set(selected.id,saved);renderOutcome();toast('击球结果已保存。');});
 on('clear-outcome','click',async()=>{available();await api.deleteOutcome(selected.id);outcomes.delete(selected.id);renderOutcome();toast('击球结果已清除，视频和分析保留。');});
+// --- Focus stage: Stage 1 waist-height takeaway check (Task 4) -------------
+// Verdicts are derived ONLY by focus-stage.mjs from preconditions + the
+// user's two-step manual confirmation, and attempts are append-only records
+// in the store. This panel states verdicts and progress; it does not
+// diagnose, and it can never re-lock a cleared stage.
+const STAGE_REASON_TEXT={OK:'两项确认都满足。',CLUBHEAD_INSIDE:'杆头在手内侧。',CLUBFACE_SKY:'杆面朝天。',CHECK_NOT_PERFORMED:'腰高没有做停顿检查，这杆不计通过也不计失败。',KEYFRAME_UNCLEAR:'关键帧看不清。',WRONG_ANGLE:'这一杆不是后方沿目标线（dtl）机位，Stage 1 只评价 dtl。',FPS_OR_TIMEBASE_INSUFFICIENT:'时间基线不足以看清腰高帧（需确认普通速度或慢动作倍率，且源帧率不低于 30）。',MARKERS_UNCONFIRMED:'关键时刻尚未确认，先确认起杆、顶点、击球三个时刻。'};
+const radioValue=name=>document.querySelector(`input[name="${name}"]:checked`)?.value||null;
+function setRadio(name,value){document.querySelectorAll(`input[name="${name}"]`).forEach(r=>r.checked=r.value===value);}
+function stagePreconditions(){const a=selected?.analysis;return {angle:selected?.angle,markersConfirmed:!!a?.markers?.confirmed,timingQuality:normalizeCaptureTiming(a?.captureTiming)?.timingQuality??null,sourceFps:selected?.source_fps??normalizeCaptureTiming(a?.captureTiming)?.sourceFps??null};}
+function stageFormInput(){return {checkPerformed:radioValue('stage-check'),positionResult:radioValue('stage-position')};}
+function stageVerdictNow(){return deriveVerdict({...stagePreconditions(),...stageFormInput()});}
+function currentStageAttempt(){if(!stageSession||!selected)return null;return latestAttempts(stageAttempts).find(a=>a.video_id===selected.id)||null;}
+function updateStagePreview(){if(!$('stage-confirm')||$('stage-confirm').hidden)return;const d=stageVerdictNow();$('stage-verdict-preview').textContent=`按当前前置条件与你的确认，这杆将记为 ${d.verdict} · ${STAGE_REASON_TEXT[d.reason]||d.reason}`;}
+async function renderStage(){
+  if(!selected||!$('stage-panel'))return;
+  try{
+    stageState=await api.focusState(STAGE1_CONFIG.id);
+    stageSession=await api.focusOpenSession();
+    stageAttempts=stageSession?await api.focusAttempts(stageSession.id):[];
+  }catch(e){console.error(e);$('stage-progress').textContent='阶段进度读取失败：'+e.message;return;}
+  const s=stageState;
+  $('stage-progress').textContent=s.status==='cleared'
+    ?`Stage 1 已通关。${s.regression_flag?'通关后出现过未通过的练习，已记录为退步标记；阶段不会重新上锁。':''}`
+    :`Stage 1 进行中 · 已连续通过 ${s.consecutive_passed_sessions} / ${STAGE1_CONFIG.sessionsToClear} 个练习（每个练习记满 ${STAGE1_CONFIG.sessionAttempts} 杆、至少 ${STAGE1_CONFIG.sessionPassCount} 杆 PASS 算通过）。`;
+  const counted=latestAttempts(stageAttempts).length;
+  $('stage-session-info').textContent=stageSession?`本次练习进行中（开始于 ${stamp(stageSession.started_at)}）· 已记 ${counted} 杆。`:'还没有开始本次练习。先点“开始一次练习”，再把要练的杆逐杆记入。';
+  $('stage-create-session').disabled=!!stageSession;
+  $('stage-close-session').disabled=!stageSession;
+  $('stage-confirm').hidden=!stageSession;
+  if(!stageSession)return;
+  const a=selected.analysis;
+  stageKeyframe=a?findWaistKeyframe(a.frames,a.markers,a.aspect):null;
+  $('stage-keyframe-info').textContent=!a?'这杆还没有分析，先完成动作分析并确认关键时刻。'
+    :stageKeyframe?.keyframeTime!=null?`腰高关键帧约在 ${stageKeyframe.keyframeTime.toFixed(2)} s（按前导腕到达髋部高度定位，仅供你确认杆头与杆面）。`
+    :`没有定位到腰高关键帧（${stageKeyframe?.reason||'关键点不足'}），这一杆只能记为看不清。`;
+  $('stage-seek-keyframe').disabled=stageKeyframe?.keyframeTime==null;
+  $('stage-keyframe-canvas').hidden=true;
+  const existing=currentStageAttempt();
+  if(existing){setRadio('stage-check',existing.check_performed);setRadio('stage-position',existing.position_result);$('stage-attempt-info').textContent=`这一杆在本次练习中已记为 ${existing.verdict} · ${STAGE_REASON_TEXT[existing.reason_code]||existing.reason_code}。再次保存会新增一条纠正记录，旧记录保留。`;}
+  else{$('stage-attempt-info').textContent='这一杆还没记入本次练习。';}
+  updateStagePreview();
+}
+document.querySelectorAll('input[name="stage-check"],input[name="stage-position"]').forEach(r=>r.addEventListener('change',updateStagePreview));
+on('stage-create-session','click',async()=>{available();stageSession=await api.focusCreateSession();await renderStage();toast('本次练习已开始，把要练的杆逐杆记入。');});
+on('stage-close-session','click',async()=>{available();if(!stageSession)return;const result=await api.focusCloseSession(stageSession.id);stageSession=null;stageAttempts=[];await renderStage();toast(result.evaluation.status==='passed'?`本次练习通过（${result.evaluation.passes}/${result.evaluation.counted} 杆 PASS）。`:`本次练习未通过（${result.evaluation.passes}/${result.evaluation.counted} 杆 PASS）。`);});
+on('stage-seek-keyframe','click',async()=>{available();if(stageKeyframe?.keyframeTime==null)return;const video=$('player');video.pause();await seek(video,stageKeyframe.keyframeTime);const canvas=$('stage-keyframe-canvas');if(video.videoWidth){canvas.width=video.videoWidth;canvas.height=video.videoHeight;canvas.getContext('2d').drawImage(video,0,0);canvas.hidden=false;}});
+on('stage-save-attempt','click',async()=>{
+  available();if(!stageSession)throw Error('先开始一次练习。');
+  const d=stageVerdictNow(),existing=currentStageAttempt();
+  const saved=await api.focusAddAttempt({sessionId:stageSession.id,videoId:selected.id,stageId:STAGE1_CONFIG.id,ruleVersion:FOCUS_STAGE_VERSION,verdict:d.verdict,reasonCode:d.reason,keyframeTime:stageKeyframe?.keyframeTime??null,keyframeMethod:stageKeyframe?.method??null,checkPerformed:radioValue('stage-check'),positionResult:radioValue('stage-position'),source:'manual_confirm',supersedesAttemptId:existing?.id});
+  stageAttempts=await api.focusAttempts(stageSession.id);
+  await renderStage();
+  toast(`已记入本次练习：${saved.verdict}。`);
+});
 on('reference','click',async()=>{available();await api.update(selected.id,{is_reference:!selected.is_reference});selected.is_reference=selected.is_reference?0:1;renderAnalysis();toast(selected.is_reference?'已设为参考挥杆；不会计入个人进步统计。':'已取消参考标记。');});
 on('player','loadedmetadata',()=>$('page-analysis').classList.toggle('portrait-video',$('player').videoHeight>$('player').videoWidth));
 on('fullscreen-video','click',async()=>{available();await document.querySelector('.play-stage').requestFullscreen();});
@@ -124,11 +180,11 @@ on('analyze','click',async()=>{
     const a={version:ANALYSIS_VERSION,model:MODEL,created:new Date().toISOString(),clip:{start,end},aspect:video.videoWidth/video.videoHeight,samplingFPS:30,frames,markers,captureTiming,freezeConfig:{...SETTLED_CONFIG},metrics:metrics(frames,markers,video.videoWidth/video.videoHeight,captureTiming)};
     a.hoganLeadSide=selected.analysis?.hoganLeadSide||'unknown';
     const changes={analysis:a};if(selected.angle_source==='auto'){const view=detectView(frames,a.aspect,{start:Math.max(start,(markers.address??start)-.5),end:markers.address!=null?markers.address+.05:start+.65});Object.assign(changes,{angle:view.angle,angle_source:'auto',angle_note:view.reason});}
-    await api.update(selected.id,changes);Object.assign(selected,changes);renderAnalysis();toast(a.metrics.coverage<.5?'主要身体点经常不可见。请检查全身入镜、光线和遮挡。':'动作识别完成，请核对三个关键时刻。');
+    await api.update(selected.id,changes);Object.assign(selected,changes);renderAnalysis();renderStage();toast(a.metrics.coverage<.5?'主要身体点经常不可见。请检查全身入镜、光线和遮挡。':'动作识别完成，请核对三个关键时刻。');
   }catch(e){$('analysis-status').textContent=e.message;throw e;}finally{worker?.terminate();worker=null;await seek(video,oldTime).catch(()=>{});busy=false;$('user-select').disabled=false;video.controls=true;$('analyze').disabled=false;$('cancel-analysis').hidden=true;$('analysis-progress').hidden=true;}
 });
 document.querySelectorAll('[data-marker]').forEach(b=>b.onclick=()=>{try{available();const a=selected.analysis,t=$('player').currentTime;if(t<a.clip.start||t>a.clip.end)throw Error('请在已分析的片段内选择时刻。');a.markers[b.dataset.marker]=t;if(b.dataset.marker==='settledAt')a.markers.settledSource='manual';a.markers.confirmed=false;a.metrics=metrics(a.frames,a.markers,a.aspect,a.captureTiming);renderAnalysis();}catch(e){toast(e.message,true);}});
-on('confirm-markers','click',async()=>{available();const a=selected.analysis,m=a.markers;if(![m.address,m.top,m.impact].every(Number.isFinite)||!(m.address<m.top&&m.top<m.impact))throw Error('请按起杆 → 顶点 → 击球附近的顺序设置三个时刻。');if(m.settledAt!=null&&!(m.settledAt<m.address))throw Error('站定点必须早于起杆时刻。');m.confirmed=true;a.metrics=metrics(a.frames,m,a.aspect,a.captureTiming);await api.update(selected.id,{analysis:a});renderAnalysis();toast(a.metrics.tempo==null?'关键时刻已保存，但可见帧不足或时序不合理，暂不生成指标。':'指标已计算并保存到个人历史记录。');});
+on('confirm-markers','click',async()=>{available();const a=selected.analysis,m=a.markers;if(![m.address,m.top,m.impact].every(Number.isFinite)||!(m.address<m.top&&m.top<m.impact))throw Error('请按起杆 → 顶点 → 击球附近的顺序设置三个时刻。');if(m.settledAt!=null&&!(m.settledAt<m.address))throw Error('站定点必须早于起杆时刻。');m.confirmed=true;a.metrics=metrics(a.frames,m,a.aspect,a.captureTiming);await api.update(selected.id,{analysis:a});renderAnalysis();renderStage();toast(a.metrics.tempo==null?'关键时刻已保存，但可见帧不足或时序不合理，暂不生成指标。':'指标已计算并保存到个人历史记录。');});
 on('timing-choice','change',async()=>{try{available();const a=selected.analysis;if(!a)return;a.captureTiming=captureTimingFromChoice($('timing-choice').value,selected.source_fps??null);a.metrics=metrics(a.frames,a.markers,a.aspect,a.captureTiming);await api.update(selected.id,{analysis:a});renderAnalysis();toast('时间基线已更新，冻结时长已按新基线重算。');}catch(e){renderAnalysis();throw e;}});
 const edges=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
 function drawOverlay(){requestAnimationFrame(drawOverlay);if(page!=='analysis')return;const canvas=$('overlay'),video=$('player'),box=canvas.getBoundingClientRect();if(canvas.width!==Math.round(box.width)||canvas.height!==Math.round(box.height)){canvas.width=Math.round(box.width);canvas.height=Math.round(box.height);}const ctx=canvas.getContext('2d');ctx.clearRect(0,0,canvas.width,canvas.height);const a=selected?.analysis;if(!$('show-pose').checked||!a||busy)return;const f=nearest(a.frames,video.currentTime);if(!f||Math.abs(f.t-video.currentTime)>.07)return;const scale=Math.min(canvas.width/video.videoWidth,canvas.height/video.videoHeight),w=video.videoWidth*scale,h=video.videoHeight*scale,ox=(canvas.width-w)/2,oy=(canvas.height-h)/2;const point=p=>[ox+p.x*w,oy+p.y*h];ctx.strokeStyle='#c1ef85';ctx.lineWidth=2;for(const [i,j]of edges){if((f.p[i]?.visibility||0)<.65||(f.p[j]?.visibility||0)<.65)continue;ctx.beginPath();ctx.moveTo(...point(f.p[i]));ctx.lineTo(...point(f.p[j]));ctx.stroke();}ctx.fillStyle='#e8f4d2';for(const p of f.p){if(p.visibility<.65)continue;ctx.beginPath();ctx.arc(...point(p),3,0,2*Math.PI);ctx.fill();}if(a.markers?.confirmed){const base=nearest(a.frames,a.markers.address)?.p?.[0];if(base?.visibility>=.65){ctx.strokeStyle='#edc68d';ctx.setLineDash([5,5]);const [x,y]=point(base);ctx.beginPath();ctx.arc(x,y,13,0,Math.PI*2);ctx.stroke();ctx.setLineDash([]);}}}
