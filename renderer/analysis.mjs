@@ -74,6 +74,39 @@ export function detectSettled(frames, address, aspect = 16/9, config = SETTLED_C
   if (duration < config.minStillDuration) return { settledAt: null, reason: 'INSUFFICIENT_PREROLL' };
   return { settledAt, reason: null };
 }
+// --- Waist-height keyframe (Task 4, Stage 1) -------------------------------
+// Locate the frame the user should LOOK AT for the waist-height takeaway
+// check: between address and top, the first moment the (better-observed)
+// wrist rises to hip height after the takeaway is actually underway. This
+// only positions a frame for human confirmation — it never judges the
+// clubhead or the clubface, which pose keypoints cannot see.
+export const KEYFRAME_METHOD = 'lead-wrist-hip-height-1';
+export function findWaistKeyframe(frames, markers, aspect = 16/9) {
+  const fail = reason => ({ keyframeTime: null, method: KEYFRAME_METHOD, wrist: null, confidence: 0, reason });
+  if (!markers || !Number.isFinite(markers.address) || !Number.isFinite(markers.top) || !(markers.address < markers.top)) return fail('NO_MARKERS');
+  const segment = (frames || []).filter(f => f.t >= markers.address - 1e-9 && f.t <= markers.top + 1e-9);
+  if (segment.length < 3) return fail('INSUFFICIENT_FRAMES');
+  const wrist = [15, 16].reduce((best, i) => segment.filter(f => good(f.p?.[i])).length > segment.filter(f => good(f.p?.[best])).length ? i : best, 15);
+  const usable = segment.filter(f => good(f.p?.[wrist]) && good(f.p?.[23]) && good(f.p?.[24]));
+  if (usable.length < 3) return fail('KEYFRAME_UNCLEAR');
+  const scales = usable.filter(f => good(f.p?.[11]) && good(f.p?.[12])).map(f => dist(mid(f.p[11], f.p[12]), mid(f.p[23], f.p[24]), aspect)).filter(v => Number.isFinite(v) && v >= .05);
+  if (!scales.length) return fail('KEYFRAME_UNCLEAR');
+  const scale = median(scales);
+  const hipY = median(usable.slice(0, 3).map(f => (f.p[23].y + f.p[24].y) / 2));
+  const startX = usable[0].p[wrist].x;
+  const smoothY = i => mean(usable.slice(Math.max(0, i - 2), i + 3).map(f => f.p[wrist].y));
+  // The wrist starts below hip height (hands hang to about mid-thigh with an
+  // iron). It counts as "at waist height" once it rises to just below the
+  // hip line AND has travelled sideways — without the travel guard, a wrist
+  // that already sits near hip height at address would match frame zero.
+  const threshold = hipY + .12 * scale, travel = .35 * scale;
+  for (let i = 1; i < usable.length; i++) {
+    if (smoothY(i) <= threshold && Math.abs(usable[i].p[wrist].x - startX) * aspect >= travel) {
+      return { keyframeTime: usable[i].t, method: KEYFRAME_METHOD, wrist, confidence: Math.round(usable.length / segment.length * 100) / 100, reason: null };
+    }
+  }
+  return fail('KEYFRAME_UNCLEAR');
+}
 // captureTiming: { sourceFps, slowMotionFactor, basis, timingQuality, choice }
 // basis ∈ embedded_metadata / user_confirmed / unknown;
 // timingQuality ∈ real_time / slow_motion_corrected / media_time_only / insufficient.
