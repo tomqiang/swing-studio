@@ -4,6 +4,7 @@ import { ANALYSIS_VERSION, MODEL, metrics, suggestMarkers, nearest, progressSumm
 import { swingInsights } from './insights.mjs';
 import { hoganChecks, studySources } from './hogan-rules.mjs';
 import { carryStats } from './shot-outcomes.mjs';
+import { recognizeMonitorImage, MonitorOcrUnavailableError } from './monitor-ocr.mjs';
 import { STAGE1_CONFIG, FOCUS_STAGE_VERSION, deriveVerdict, latestAttempts } from './focus-stage.mjs';
 import { OBSERVATION_STAGES, STAGE_MEASURERS, summarizeObservations } from './stage-observations.mjs';
 import { detectView, angleName, knownView } from './view-detection.mjs';
@@ -95,6 +96,20 @@ function renderOutcome(){if(!selected)return;const o=outcomes.get(selected.id);$
   $('outcome-stats').textContent=stats.enough?`${esc(selected.club)} 实测 carry 下限（最近 ${stats.count} 条实测的 25 分位）：${fmt(stats.floor,0)} 码${stats.excludedVisual?` · 另有 ${stats.excludedVisual} 条目测估计未计入`:''}`:`${esc(selected.club)} 实测样本不足：目前 ${stats.count} 条实测 carry，满 5 条才显示 carry 下限${stats.excludedVisual?` · 目测估计 ${stats.excludedVisual} 条只存档，不计入`:''}。`;}
 on('save-outcome','click',async()=>{available();const raw=$('outcome-carry').value.trim();const outcome={direction:$('outcome-direction').value,contact:$('outcome-contact').value,carry_yards:raw===''?null:+raw,carry_source:$('outcome-source').value||null};const saved=await api.saveOutcome(selected.id,outcome);outcomes.set(selected.id,saved);renderOutcome();toast('击球结果已保存。');});
 on('clear-outcome','click',async()=>{available();await api.deleteOutcome(selected.id);outcomes.delete(selected.id);renderOutcome();toast('击球结果已清除，视频和分析保留。');});
+// --- Launch-monitor screenshot OCR (Segment 4) ----------------------------
+// Recognition runs locally (tesseract.js from vendor/ocr) and only PREFILLS
+// the form: carry is rounded into the carry input and the source select is
+// set to launch_monitor. Nothing is saved until the user clicks 保存击球结果，
+// which goes through the same api.saveOutcome path as manual entry. Any
+// failure or low-confidence parse leaves the form untouched.
+on('outcome-ocr-file','change',async e=>{const file=e.target.files?.[0];e.target.value='';if(!file||!selected)return;const st=$('outcome-ocr-status');st.textContent='正在本机识别截图…';
+  try{const r=await recognizeMonitorImage(file);const c=r.fields.carryYards;
+    if(r.ok&&c){const rounded=Math.round(c.value);$('outcome-carry').value=rounded;$('outcome-source').value='launch_monitor';
+      const extra=[r.fields.ballSpeedMph?`球速 ${fmt(r.fields.ballSpeedMph.value,1)} mph`:'',r.fields.totalYards?`总距离 ${fmt(r.fields.totalYards.value,0)} 码`:''].filter(Boolean).join(' · ');
+      st.textContent=`识别到 carry ${fmt(c.value,1)} 码，已预填为 ${rounded} 码，来源记为实测 · 发射监测${extra?`（同时识别到 ${extra}，仅供核对，不入档）`:''}。请核对后点“保存击球结果”。`;}
+    else if(r.rejected.some(x=>x.unit==='metres')){st.textContent='截图中的距离单位是米（metres），未自动填入，避免误按码保存。请手工换算后录入。';}
+    else{st.textContent='没有可靠地识别出 carry，未改动任何输入。请核对截图是否清晰完整，或直接手工录入。';}
+  }catch(err){st.textContent=err instanceof MonitorOcrUnavailableError?`${err.message}`:`识别失败：${err.message}。未改动任何输入，请手工录入。`;}});
 // --- Focus stage: Stage 1 waist-height takeaway check (Task 4) -------------
 // Verdicts are derived ONLY by focus-stage.mjs from preconditions + the
 // user's two-step manual confirmation, and attempts are append-only records
