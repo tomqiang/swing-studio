@@ -37,6 +37,45 @@ function clipRange(start,end,duration){
   if(![start,end,duration].every(Number.isFinite)||start<0||end>duration+.05||end-start<.2||end-start>20.001)throw Error('请选择视频内 0.2–20 秒的挥杆片段。');
   return {start,end:Math.min(end,duration)};
 }
+const REPORT_STATUSES=['saved','deferred','discarded','manual'];
+const START_REASONS=['detected','clipped'],END_REASONS=['settled','lowering','review','manual'];
+// Validate one renderer-supplied detection report against its clip and the
+// source duration. Correspondence (count/order/index/final bounds) is checked
+// here so evidence cannot be silently re-paired with a different clip later.
+function validateDetectionReport(report,index,range,duration){
+  if(!report||typeof report!=='object')throw Error('缺少检测报告。');
+  if(report.candidateIndex!==undefined&&report.candidateIndex!==index)throw Error('检测报告与片段顺序不一致。');
+  const status=report.status||'saved';
+  if(!REPORT_STATUSES.includes(status))throw Error('无效的检测报告状态。');
+  if(report.algorithmVersion!==null&&report.algorithmVersion!==undefined&&(typeof report.algorithmVersion!=='string'||!report.algorithmVersion||report.algorithmVersion.length>64))throw Error('检测报告缺少算法版本。');
+  if(report.startReason!=null&&!START_REASONS.includes(report.startReason))throw Error('无效的检测起点原因。');
+  if(report.endReason!=null&&!END_REASONS.includes(report.endReason))throw Error('无效的检测终点原因。');
+  const inRange=v=>v===null||v===undefined||(Number.isFinite(+v)&&+v>=0&&+v<=duration+.05);
+  for(const key of ['detectedStart','detectedEnd','beforeAt','topAt','impactProxyAt','finalStart','finalEnd'])if(!inRange(report[key]))throw Error('检测报告时间超出视频范围。');
+  if(report.quality!=null&&(!Number.isFinite(+report.quality)||+report.quality<0||+report.quality>1))throw Error('检测报告质量值超出范围。');
+  if(report.wrist!=null&&![15,16].includes(report.wrist))throw Error('无效的检测手腕。');
+  if(report.samplingFps!=null&&(!Number.isFinite(+report.samplingFps)||+report.samplingFps<=0||+report.samplingFps>960))throw Error('无效的检测采样率。');
+  if(report.aspect!=null&&(!Number.isFinite(+report.aspect)||+report.aspect<=0))throw Error('无效的检测画面比例。');
+  if(report.finalStart!=null&&Math.abs(+report.finalStart-range.start)>.011)throw Error('检测报告最终起点与片段不一致。');
+  if(report.finalEnd!=null&&Math.abs(+report.finalEnd-range.end)>.011)throw Error('检测报告最终终点与片段不一致。');
+  if(report.corrections!==undefined&&!Array.isArray(report.corrections))throw Error('检测报告修正记录无效。');
+  return {
+    candidateIndex:index,status,source:report.source==='manual'?'manual':'auto',
+    algorithmVersion:report.algorithmVersion??null,model:typeof report.model==='string'?report.model.slice(0,120):null,
+    samplingFps:report.samplingFps??null,aspect:report.aspect??null,config:report.config??null,
+    detectedStart:report.detectedStart??null,detectedEnd:report.detectedEnd??null,
+    beforeAt:report.beforeAt??null,topAt:report.topAt??null,impactProxyAt:report.impactProxyAt??null,
+    quality:report.quality??null,wrist:report.wrist??null,startReason:report.startReason??null,endReason:report.endReason??null,
+    finalStart:report.finalStart??range.start,finalEnd:report.finalEnd??range.end,corrections:report.corrections??[],
+  };
+}
+// Legacy/manual single-clip path: no detector ran, so record an honest
+// manual report instead of fabricating detection fields.
+function manualReport(index,range){
+  return {candidateIndex:index,status:'manual',source:'manual',algorithmVersion:null,model:null,samplingFps:null,aspect:null,config:null,
+    detectedStart:range.start,detectedEnd:range.end,beforeAt:null,topAt:null,impactProxyAt:null,quality:null,wrist:null,
+    startReason:null,endReason:null,finalStart:range.start,finalEnd:range.end,corrections:[]};
+}
 class Importer {
   constructor(store){this.store=store;this.pending=null;this.processing=false;}
   need(token){const p=this.pending;if(!p||p.token!==token||p.owner!==this.store.needUser().id)throw Error('导入预览已失效，请重新选择视频。');return p;}
@@ -48,15 +87,19 @@ class Importer {
     catch(e){if(this.pending===p)this.pending=null;throw e;}
   }
   async commit(token,start,end){return (await this.commitBatch(token,[{start,end}]))[0];}
-  async commitBatch(token,ranges){
+  async commitBatch(token,ranges,reports){
     const p=this.need(token);if(this.processing)throw Error('正在保存片段。');
     if(!Array.isArray(ranges)||!ranges.length||ranges.length>100)throw Error('请选择 1–100 个挥杆片段。');
-    const selected=ranges.map(r=>{
+    if(reports!==undefined&&reports!==null&&(!Array.isArray(reports)||reports.length!==ranges.length))throw Error('检测报告与片段数量不一致。');
+    const selected=ranges.map((r,i)=>{
       const range=clipRange(r?.start,r?.end,p.duration);
       if(r.view){
         if(!['face','side','dtl','other','unknown'].includes(r.view.angle)||!['auto','manual'].includes(r.view.source))throw Error('无效的拍摄机位。');
         range.view={angle:r.view.angle,source:r.view.source,reason:typeof r.view.reason==='string'?r.view.reason.slice(0,240):''};
       }
+      // Keep each report attached to its own range before sorting, so the
+      // candidate<->clip pairing survives the sort below.
+      range.report=reports?validateDetectionReport(reports[i],i,range,p.duration):manualReport(i,range);
       return range;
     }).sort((a,b)=>a.start-b.start);
     for(let i=1;i<selected.length;i++)if(Math.abs(selected[i].start-selected[i-1].start)<.02&&Math.abs(selected[i].end-selected[i-1].end)<.02)throw Error('有重复片段，请取消重复选择。');
@@ -80,4 +123,4 @@ class Importer {
   close(){this.pending?.controller.abort();this.pending=null;}
   whenIdle(){return this.idle||Promise.resolve();}
 }
-module.exports={Importer,clipRange,probe,probeInfo,embeddedCaptureTime};
+module.exports={Importer,clipRange,probe,probeInfo,embeddedCaptureTime,validateDetectionReport,manualReport};

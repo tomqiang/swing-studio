@@ -24,6 +24,17 @@ class Store {
     if (!columns.includes('captured_source')) this.db.exec("ALTER TABLE videos ADD COLUMN captured_source TEXT NOT NULL DEFAULT 'unknown'");
     for(const [name,type] of [['storage',"TEXT NOT NULL DEFAULT 'videos'"],['source_name','TEXT'],['source_start','REAL'],['source_end','REAL'],['batch_id','TEXT'],['thumbnail','INTEGER NOT NULL DEFAULT 0']])if(!columns.includes(name))this.db.exec(`ALTER TABLE videos ADD COLUMN ${name} ${type}`);
     this.db.exec('CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    // Task 1: immutable detection evidence. One row per import candidate;
+    // raw detected_* fields are never overwritten by later user corrections,
+    // which live only in final_* / correction_json.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS detection_reports(
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+      video_id TEXT REFERENCES videos(id), pending_import_id TEXT,
+      status TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'auto', candidate_index INTEGER NOT NULL,
+      source_name TEXT, algorithm_version TEXT, model TEXT, sampling_fps REAL, aspect REAL,
+      config_json TEXT, detected_start REAL, detected_end REAL, before_at REAL, top_at REAL, impact_proxy_at REAL,
+      quality REAL, wrist INTEGER, start_reason TEXT, end_reason TEXT,
+      final_start REAL, final_end REAL, correction_json TEXT, created_at TEXT NOT NULL)`);
     // Reuse matching legacy IDs so their video folders and analysis remain intact.
     const insert = this.db.prepare("INSERT OR IGNORE INTO users(id,name,salt,hash,hand) VALUES(?,?, '', '', 'right')");
     for (const name of PROFILE_NAMES) insert.run(randomUUID(), name);
@@ -75,9 +86,73 @@ class Store {
         const id=this.save(clip.file,'.mp4',{...metadata,...view,title,duration:clip.duration},'processed');ids.push(id);files.push(this.file(id));
         const thumb=path.join(path.dirname(this.file(id)),`${id}.jpg`);files.push(thumb);fs.copyFileSync(clip.thumbnail,thumb);
         this.db.prepare('UPDATE videos SET source_name=?,source_start=?,source_end=?,batch_id=?,created=?,thumbnail=1 WHERE id=?').run(text(sourceName,255),clip.start,clip.end,batch,created,id);
+        // Detection evidence is written in the same transaction as the
+        // processed video: a failed clip leaves neither a video nor a report.
+        if(clip.report)this.insertDetectionReport(clip.report,{videoId:id,sourceName});
       }
       this.db.exec('COMMIT');return ids;
     }catch(e){this.db.exec('ROLLBACK');for(const file of files)fs.rmSync(file,{force:true});throw e;}
+  }
+  // --- Detection reports (Task 1) -------------------------------------------
+  // Normalize + validate one report before it is written. Raw detection
+  // fields are stored exactly as reported; nothing here invents values for
+  // missing evidence (absent fields stay NULL).
+  normalizeDetectionReport(report) {
+    if (!report || typeof report !== 'object') throw Error('缺少检测报告。');
+    const num = v => v === null || v === undefined ? null : (Number.isFinite(+v) ? +v : (() => { throw Error('检测报告数值无效。'); })());
+    const status = report.status || 'saved';
+    if (!['saved', 'deferred', 'discarded', 'manual'].includes(status)) throw Error('无效的检测报告状态。');
+    const source = report.source === 'manual' ? 'manual' : 'auto';
+    if (!Number.isInteger(report.candidateIndex) || report.candidateIndex < 0) throw Error('检测报告缺少候选序号。');
+    const startReason = report.startReason ?? null, endReason = report.endReason ?? null;
+    if (startReason !== null && !['detected', 'clipped'].includes(startReason)) throw Error('无效的检测起点原因。');
+    if (endReason !== null && !['settled', 'lowering', 'review', 'manual'].includes(endReason)) throw Error('无效的检测终点原因。');
+    const quality = num(report.quality); if (quality !== null && (quality < 0 || quality > 1)) throw Error('检测报告质量值超出范围。');
+    const wrist = report.wrist === null || report.wrist === undefined ? null : report.wrist;
+    if (wrist !== null && ![15, 16].includes(wrist)) throw Error('无效的检测手腕。');
+    const corrections = report.corrections === undefined ? [] : report.corrections;
+    if (!Array.isArray(corrections)) throw Error('检测报告修正记录无效。');
+    return {
+      status, source, candidateIndex: report.candidateIndex,
+      algorithmVersion: text(report.algorithmVersion, 64) || null, model: text(report.model, 120) || null,
+      samplingFps: num(report.samplingFps), aspect: num(report.aspect),
+      config: report.config ?? null,
+      detectedStart: num(report.detectedStart), detectedEnd: num(report.detectedEnd),
+      beforeAt: num(report.beforeAt), topAt: num(report.topAt), impactProxyAt: num(report.impactProxyAt),
+      quality, wrist, startReason, endReason,
+      finalStart: num(report.finalStart), finalEnd: num(report.finalEnd), corrections,
+    };
+  }
+  // Low-level insert; the caller owns any surrounding transaction.
+  insertDetectionReport(report, { videoId = null, pendingImportId = null, sourceName = null } = {}) {
+    const r = this.normalizeDetectionReport(report), id = randomUUID();
+    this.db.prepare(`INSERT INTO detection_reports(id,user_id,video_id,pending_import_id,status,source,candidate_index,source_name,algorithm_version,model,sampling_fps,aspect,config_json,detected_start,detected_end,before_at,top_at,impact_proxy_at,quality,wrist,start_reason,end_reason,final_start,final_end,correction_json,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id, this.needUser().id, videoId, pendingImportId, r.status, r.source, r.candidateIndex,
+      text(sourceName ?? report.sourceName, 255) || null, r.algorithmVersion, r.model, r.samplingFps, r.aspect,
+      r.config === null ? null : JSON.stringify(r.config), r.detectedStart, r.detectedEnd, r.beforeAt, r.topAt, r.impactProxyAt,
+      r.quality, r.wrist, r.startReason, r.endReason, r.finalStart, r.finalEnd,
+      JSON.stringify(r.corrections), new Date().toISOString());
+    return id;
+  }
+  saveDetectionReports(reports, { videoIds = null, pendingImportId = null, sourceName = null } = {}) {
+    if (!Array.isArray(reports)) throw Error('检测报告必须是数组。');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ids = reports.map((report, i) => this.insertDetectionReport(report, { videoId: videoIds ? videoIds[i] : (report.videoId ?? null), pendingImportId, sourceName }));
+      this.db.exec('COMMIT'); return ids;
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  detectionReportRow(row) {
+    if (!row) return row;
+    return { ...row, config: row.config_json ? JSON.parse(row.config_json) : null, corrections: row.correction_json ? JSON.parse(row.correction_json) : [] };
+  }
+  detectionReportsForVideo(videoId) {
+    this.get(videoId); // enforces ownership
+    return this.db.prepare('SELECT * FROM detection_reports WHERE video_id=? AND user_id=? ORDER BY candidate_index,id').all(String(videoId), this.needUser().id).map(r => this.detectionReportRow(r));
+  }
+  detectionReportsForPending(pendingImportId) {
+    return this.db.prepare('SELECT * FROM detection_reports WHERE pending_import_id=? AND user_id=? ORDER BY candidate_index,id').all(String(pendingImportId), this.needUser().id).map(r => this.detectionReportRow(r));
   }
   update(id, changes) {
     this.get(id);
@@ -94,7 +169,7 @@ class Store {
       this.db.prepare('UPDATE videos SET analysis=? WHERE id=?').run(json, id);
     }
   }
-  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
+  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
   close() { this.db.close(); }
 }
 module.exports = { Store, MAX_VIDEO };

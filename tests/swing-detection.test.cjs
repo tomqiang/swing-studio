@@ -70,3 +70,25 @@ test('does not bridge long missing poses, multiple people, or treat a held finis
   assert.deepEqual(detectSwingRanges(frames.map(f=>({...f,poseCount:2})),15,1),[]);
   assert.deepEqual(detectSwingRanges(frames.map(f=>f.t>=2.5&&f.t<=3.2?frame(f.t,.3,.1):f),15,1),[]);
 });
+test('candidates keep full detection evidence and the exported config holds the thresholds in use',async()=>{
+  const {detectSwingRanges,DETECTION_VERSION,DETECTION_CONFIG}=await import('../renderer/swing-detection.mjs');
+  assert.ok(typeof DETECTION_VERSION==='string'&&DETECTION_VERSION.length>0);
+  // Spot-check the gathered constants against the values the detector ran
+  // with before Task 1; any drift here means behaviour was changed, not gathered.
+  assert.equal(DETECTION_CONFIG.pose.minVisibility,.55);
+  assert.equal(DETECTION_CONFIG.pose.minScale,.05);
+  assert.equal(DETECTION_CONFIG.quality.minCoverage,.75);
+  assert.equal(DETECTION_CONFIG.quality.maxGap,.4);
+  assert.equal(DETECTION_CONFIG.leadIn.min,.75);
+  assert.equal(DETECTION_CONFIG.leadIn.backswingFactor,.8);
+  assert.equal(DETECTION_CONFIG.finish.settled.maxSpread,.20);
+  assert.equal(DETECTION_CONFIG.finish.lowering.minRise,.65);
+  assert.equal(DETECTION_CONFIG.apex.maxY,-.18);
+  const frames=Array.from({length:160},(_,i)=>{const t=i/8;return frame(t,t>=4.5?.2:swing(t,2));});
+  const [range]=detectSwingRanges(frames,20,1);
+  for(const key of ['start','end','before','top','impact','startReason','endReason','quality','wrist'])assert.ok(key in range,'missing candidate field '+key);
+  assert.ok(range.quality>=.75&&range.quality<=1);
+  assert.ok([15,16].includes(range.wrist));
+  assert.ok(range.before<range.top&&range.top<range.impact);
+  assert.equal(range.endReason,'settled');
+});

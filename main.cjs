@@ -71,11 +71,14 @@ app.whenReady().then(async () => {
     return importQueue.start(result.filePaths, metadata);
   });
   handle('commit-import', (token,start,end) => importer.commit(token,start,end));
-  handle('commit-import-batch', async(token,ranges) => {const ids=await importer.commitBatch(token,ranges);if(importQueue.current?.reviewId)await pendingImports.remove(importQueue.current.reviewId);return ids;});
+  handle('commit-import-batch', async(token,ranges,reports) => {const ids=await importer.commitBatch(token,ranges,reports);if(importQueue.current?.reviewId)await pendingImports.remove(importQueue.current.reviewId);return ids;});
   handle('pending-imports',()=>pendingImports.list());
-  handle('defer-import',async reason=>{
+  handle('defer-import',async (reason,reports)=>{
     const q=importQueue.current;if(!q||q.owner!==store.needUser().id||q.index<1||importer.processing)throw Error('当前视频不可转入待处理。');
-    const index=q.index,pending=importer.pending,id=q.reviewId||await pendingImports.keep(q.files[index-1],q.metadata,reason);
+    const index=q.index,pending=importer.pending;
+    let id=q.reviewId;
+    if(!id)id=await pendingImports.keep(q.files[index-1],q.metadata,reason,reports);
+    else if(Array.isArray(reports)&&reports.length)store.saveDetectionReports(reports.map(r=>({...r,status:r.status==='discarded'?'discarded':'deferred'})),{pendingImportId:id,sourceName:q.files[index-1].split(/[\\/]/).at(-1)});
     if(importQueue.current===q&&q.index===index&&importer.pending===pending){importer.close();await importer.whenIdle();}return id;
   });
   handle('review-import',async id=>{

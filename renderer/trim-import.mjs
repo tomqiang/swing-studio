@@ -1,4 +1,4 @@
-import { detectSwingRanges } from './swing-detection.mjs';
+import { detectSwingRanges, DETECTION_VERSION, DETECTION_CONFIG } from './swing-detection.mjs';
 import { detectView, angleName } from './view-detection.mjs';
 import { automaticImportPlan } from './auto-import.mjs';
 const $=id=>document.getElementById(id),api=window.studio;
@@ -15,9 +15,50 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
   let finish;const result=new Promise(resolve=>finish=resolve);
   const controller=new AbortController(),signal=controller.signal;
   let scannedFrames=[];
+  let scanAspect=null;
+  const SCAN_FPS=12, POSE_MODEL='pose_landmarker_full';
+  // Build the persistable detection report for one candidate. Raw detected_*
+  // values always come from the snapshot taken at scan time; user edits only
+  // ever land in final_* and corrections. Manual ranges get an honest manual
+  // report: every automatic event field stays null.
+  function buildReport(candidate,index,status){
+    const manual=!candidate||candidate.manual===true||candidate.startReason===undefined;
+    const detectedStart=manual?(candidate?candidate.start:null):candidate.detected.start;
+    const detectedEnd=manual?(candidate?candidate.end:null):candidate.detected.end;
+    return {
+      candidateIndex:index,
+      status:manual&&status==='saved'?'manual':status,
+      source:manual?'manual':'auto',
+      algorithmVersion:manual?null:DETECTION_VERSION,
+      model:manual?null:POSE_MODEL,
+      samplingFps:manual?null:SCAN_FPS,
+      aspect:scanAspect,
+      config:manual?null:DETECTION_CONFIG,
+      detectedStart,detectedEnd,
+      beforeAt:manual?null:(candidate.before??null),
+      topAt:manual?null:(candidate.top??null),
+      impactProxyAt:manual?null:(candidate.impact??null),
+      impactProxy:!manual,
+      quality:manual?null:(candidate.quality??null),
+      wrist:manual?null:(candidate.wrist??null),
+      startReason:manual?null:candidate.startReason,
+      endReason:manual?null:(candidate.detected.endReason??candidate.endReason),
+      finalStart:candidate?candidate.start:null,
+      finalEnd:candidate?candidate.end:null,
+      corrections:manual?[]:(candidate.corrections||[]),
+    };
+  }
+  function trackCorrection(candidate,field,to){
+    if(!candidate.detected)return;const from=candidate.detected[field];const list=candidate.corrections||(candidate.corrections=[]);
+    const prev=list.find(c=>c.field===field);
+    if(Math.abs(from-to)<.005){if(prev)list.splice(list.indexOf(prev),1);return;}
+    if(prev){prev.to=to;prev.reason=field==='end'?'manual_end':'manual_start';}
+    else list.push({field,from,to,reason:field==='end'?'manual_end':'manual_start'});
+  }
   async function defer(reason){
     if(closed)return;saving=true;controls();$('trim-status').textContent='正在保留原视频到待处理，随后继续下一项…';
-    try{const id=await api.deferImport(reason);if(!closed){release();finish({deferred:id,reason});}}
+    const reports=candidates.map((c,i)=>buildReport(c,i,c.enabled===false?'discarded':'deferred'));
+    try{const id=await api.deferImport(reason,reports);if(!closed){release();finish({deferred:id,reason});}}
     catch(e){if(!closed){saving=false;automatic=false;$('trim-manual').hidden=true;controls();$('trim-status').textContent='保留失败，已暂停自动导入：'+e.message;}}
   }
   function currentView(r){
@@ -43,7 +84,7 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
     $('trim-candidates').replaceChildren(...candidates.map((r,i)=>new Option('第 '+(i+1)+' 段 · '+clock(r.start)+' – '+clock(r.end),String(i))));$('trim-candidates').value=String(active);
     $('trim-batch-list').replaceChildren(...candidates.map((r,i)=>{const row=document.createElement('div');row.className='trim-batch-row';const label=document.createElement('label');label.className='check';const check=document.createElement('input');check.type='checkbox';check.checked=r.enabled;check.dataset.include=String(i);check.setAttribute('aria-label','保存第 '+(i+1)+' 杆');label.append(check,'第 '+(i+1)+' 杆');const button=document.createElement('button');button.className='text-button';button.dataset.edit=String(i);button.setAttribute('aria-pressed',String(i===active));button.textContent=clock(r.start)+' – '+clock(r.end)+' · '+(r.endReason==='settled'?'收杆已稳定':r.endReason==='lowering'?'放松段估计，请检查':r.endReason==='review'?'终点待核对':'编辑 / 预览');row.append(label,button);return row;}));
   }
-  function updateCandidate(){if(active>=0){candidates[active].start=+$('trim-start').value;if(candidates[active].end!==+$('trim-end').value)candidates[active].endReason='manual';candidates[active].end=+$('trim-end').value;renderCandidates();}controls();renderView();}
+  function updateCandidate(){if(active>=0){const c=candidates[active];const newStart=+$('trim-start').value,newEnd=+$('trim-end').value;if(c.start!==newStart){c.start=newStart;trackCorrection(c,'start',newStart);}if(c.end!==newEnd){c.endReason='manual';c.end=newEnd;trackCorrection(c,'end',newEnd);}renderCandidates();}controls();renderView();}
   async function editCandidate(index){active=index;const r=candidates[index];video.pause();preview=false;setRange(r.start,r.end);renderCandidates();controls();renderView();await seek(video,r.start);}
   function setRange(start,end){$('trim-start').value=start.toFixed(2);$('trim-end').value=end.toFixed(2);controls();}
   function release(){closed=true;scanCancelled=true;worker?.terminate();clearInterval(poll);controller.abort();video.pause();video.removeAttribute('src');video.load();dialog.close();}
@@ -70,7 +111,7 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
       }
       if(closed)return;
       if(scanCancelled){$('trim-status').textContent='已停止自动识别，请手动选择起点和终点。';return;}
-      scannedFrames=frames;candidates=detectSwingRanges(frames,source.duration,video.videoWidth/video.videoHeight).map(r=>({...r,enabled:true}));active=candidates.length?0:-1;renderCandidates();
+      scannedFrames=frames;scanAspect=video.videoWidth/video.videoHeight;candidates=detectSwingRanges(frames,source.duration,video.videoWidth/video.videoHeight).map(r=>({...r,enabled:true,detected:{start:r.start,end:r.end,endReason:r.endReason},corrections:[]}));active=candidates.length?0:-1;renderCandidates();
       if(candidates.length){setRange(candidates[0].start,candidates[0].end);await seek(video,candidates[0].start);const uncertain=candidates.filter(c=>['review','lowering'].includes(c.endReason)).length;$('trim-status').textContent=`找到 ${candidates.length} 段可能的挥杆；收杆稳定后保留约 0.25 秒。${uncertain?`${uncertain} 段终点依据不足或按放松动作估计，请回放收杆核对。`:''}已全部勾选，请逐段预览后保存。`;}
       else{await seek(video,oldTime);$('trim-status').textContent='没有找到可靠的挥杆候选。请拖动进度条，手动标记起点与终点。';}
     }catch(e){failure=e.message;if(!closed)$('trim-status').textContent=`${e.message} 仍可手动选择片段。`;}
@@ -87,7 +128,7 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
   bind('trim-candidates','change',()=>editCandidate(+$('trim-candidates').value));
   $('trim-batch-list').addEventListener('change',e=>{if(e.target.dataset.include!==undefined){candidates[+e.target.dataset.include].enabled=e.target.checked;controls();}},{signal});
   $('trim-batch-list').addEventListener('click',e=>{if(e.target.dataset.edit!==undefined)editCandidate(+e.target.dataset.edit).catch(err=>$('trim-status').textContent=err.message);},{signal});
-  bind('trim-add','click',async()=>{const start=candidates.length?Math.min(+$('trim-end').value,Math.max(0,source.duration-1)):+$('trim-start').value;const end=candidates.length?Math.min(source.duration,start+5):+$('trim-end').value;candidates.push({start,end,enabled:true});await editCandidate(candidates.length-1);$('trim-status').textContent='请调整这段的起止时间；列表中的其他片段会保留。';});
+  bind('trim-add','click',async()=>{const start=candidates.length?Math.min(+$('trim-end').value,Math.max(0,source.duration-1)):+$('trim-start').value;const end=candidates.length?Math.min(source.duration,start+5):+$('trim-end').value;candidates.push({start,end,enabled:true,manual:true});await editCandidate(candidates.length-1);$('trim-status').textContent='请调整这段的起止时间；列表中的其他片段会保留。';});
   for(const id of ['trim-start','trim-end'])bind(id,'input',()=>{preview=false;video.pause();updateCandidate();});
   bind('trim-start-here','click',()=>{video.pause();$('trim-start').value=video.currentTime.toFixed(2);updateCandidate();});bind('trim-end-here','click',()=>{video.pause();$('trim-end').value=video.currentTime.toFixed(2);updateCandidate();});
   bind('trim-prev','click',async()=>{preview=false;video.pause();await seek(video,Math.max(0,video.currentTime-1/30));});bind('trim-next','click',async()=>{preview=false;video.pause();await seek(video,Math.min(source.duration-.02,video.currentTime+1/30));});
@@ -98,10 +139,20 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
   bind('trim-preview','click',async()=>{const r=range();await seek(video,r.start);preview=true;await video.play();});
   video.addEventListener('timeupdate',()=>{$('trim-clock').textContent=`${clock(video.currentTime)} / ${clock(source.duration)}`;if(!scanning)$('trim-scrub').value=String(video.currentTime);if(preview&&video.currentTime>=+$('trim-end').value){video.pause();preview=false;}},{signal});
   async function save(batch){
-    const selectedRanges=batch?candidates.filter(c=>c.enabled):[{...range(),view:candidates[active]?.view}];
-    const ranges=selectedRanges.map(c=>({start:c.start,end:c.end,view:currentView(c)}));saving=true;preview=false;video.pause();controls();$('trim-progress').hidden=false;$('trim-progress').value=0;$('trim-status').textContent='正在处理 '+ranges.length+' 段挥杆，完成后保存到 processed 文件夹…';
+    const chosen=batch?candidates.filter(c=>c.enabled).map(c=>({candidate:c})):[{candidate:active>=0?candidates[active]:null}];
+    const ranges=chosen.map(({candidate})=>{
+      const bounds=batch?{start:candidate.start,end:candidate.end}:range();
+      return {start:bounds.start,end:bounds.end,view:currentView(candidate||bounds)};
+    });
+    const reports=chosen.map(({candidate},i)=>{
+      const report=buildReport(candidate,i,'saved');
+      report.finalStart=ranges[i].start;report.finalEnd=ranges[i].end;
+      if(!candidate){report.detectedStart=ranges[i].start;report.detectedEnd=ranges[i].end;}
+      return report;
+    });
+    saving=true;preview=false;video.pause();controls();$('trim-progress').hidden=false;$('trim-progress').value=0;$('trim-status').textContent='正在处理 '+ranges.length+' 段挥杆，完成后保存到 processed 文件夹…';
     poll=setInterval(()=>api.importProgress(source.token).then(n=>{if(!closed)$('trim-progress').value=n;}).catch(()=>{}),500);
-    try{const ids=await api.commitImportBatch(source.token,ranges);release();finish(ids);}
+    try{const ids=await api.commitImportBatch(source.token,ranges,reports);release();finish(ids);}
     catch(e){if(!closed){$('trim-status').textContent=e.message;saving=false;clearInterval(poll);$('trim-progress').hidden=true;controls();if(automatic)await defer('自动剪辑失败：'+e.message);}}
   }
   bind('trim-save','click',()=>save(false));bind('trim-save-all','click',()=>save(true));
