@@ -9,6 +9,11 @@ import { STAGE1_CONFIG, FOCUS_STAGE_VERSION, deriveVerdict, latestAttempts } fro
 import { OBSERVATION_STAGES, STAGE_MEASURERS, summarizeObservations } from './stage-observations.mjs';
 import { detectView, angleName, knownView } from './view-detection.mjs';
 const $=id=>document.getElementById(id), api=window.studio;
+const sourceSetting=document.createElement('label');sourceSetting.className='check auto-import-setting';sourceSetting.innerHTML='<input id="retain-original" type="checkbox">导入时保留原片';
+$('auto-import').closest('label').after(sourceSetting);
+const sourceHelp=document.createElement('p');sourceHelp.className='caption';sourceHelp.textContent='默认关闭。开启后保留完整原片；删除挥杆片段不会删除原片。';sourceSetting.after(sourceHelp);
+const sourceFolderButton=document.createElement('button');sourceFolderButton.className='text-button';sourceFolderButton.textContent='打开原片文件夹';sourceFolderButton.onclick=()=>api.sourcesFolder();sourceHelp.after(sourceFolderButton);
+const sourcePanel=document.createElement('div');sourcePanel.className='caption';sourcePanel.innerHTML='<p id="source-info"></p><button id="open-source" class="secondary" hidden>打开完整原片</button> <button id="rescan-source" class="secondary" hidden>重新扫描原片 / 对比检测</button>';$('export-video').closest('.toolbar').after(sourcePanel);
 const referenceButton=document.createElement('button');referenceButton.id='reference';referenceButton.className='secondary';referenceButton.textContent='☆ 设为参考挥杆';$('export-video').before(referenceButton);
 $('filter-status').add(new Option('参考挥杆','reference'));
 document.querySelector('footer span').textContent='视频保存在本机资料库，不经本应用上传。';
@@ -32,7 +37,7 @@ function renderPending(){
   $('pending-list').innerHTML=pendingVideos.map(v=>`<div class="pending-row"><div><strong>${esc(v.name)}</strong><p class="caption">${esc(v.reason)}</p></div><button class="secondary" data-review-import="${esc(v.id)}">手动剪辑</button></div>`).join('');
 }
 on('pending-list','click',e=>{const b=e.target.closest('[data-review-import]');if(b)return importVideo(false,b.dataset.reviewImport);});
-async function enter(u){user=u;$('username').textContent=u.name;$('avatar').textContent=u.name[0];$('userhand').textContent='个人练习记录';$('user-select').value=u.id;await refresh();showPage('capture');$('startup-status').hidden=true;$('app').hidden=false;}
+async function enter(u){user=u;$('username').textContent=u.name;$('avatar').textContent=u.name[0];$('userhand').textContent='个人练习记录';$('user-select').value=u.id;$('retain-original').checked=await api.retainOriginal();await refresh();showPage('capture');$('startup-status').hidden=true;$('app').hidden=false;}
 function clearProfileView(){pausePlayers();selected=null;comparePair=null;videos=[];outcomes=new Map();observationRecords={};stageState=null;stageSession=null;stageAttempts=[];stageKeyframe=null;$('library-grid').replaceChildren();$('progress-content').replaceChildren();$('notes').value='';$('capture-title').value='';for(const id of ['player','compare-a','compare-b']){$(id).removeAttribute('src');$(id).load();}}
 on('user-select','change',async()=>{
   const id=$('user-select').value;
@@ -47,11 +52,11 @@ on('user-select','change',async()=>{
 on('open-folder','click',()=>api.dataFolder());on('open-processed','click',()=>api.processedFolder());
 document.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>{try{showPage(b.dataset.page);}catch(e){toast(e.message,true);}}));
 function metadata(){const auto=$('angle').value==='auto';return {title:$('capture-title').value.trim()||`${$('club').value} · 挥杆练习`,angle:auto?'unknown':$('angle').value,angle_source:auto?'auto':'manual',club:$('club').value,setup:$('setup').value.trim()||'默认机位'};}
-async function importVideo(fromPhone=false,reviewId=null){
+async function importVideo(fromPhone=false,reviewId=null,sourceVideoId=null){
   available();pausePlayers();busy=true;$('user-select').disabled=true;
   const saved=[];let skipped=0,deferred=0,stopped=false,failure;
   try{
-    let meta=metadata();const automatic=!reviewId&&$('auto-import').checked;let source=reviewId?await api.reviewImport(reviewId):fromPhone?await receivePhone(meta):await api.importVideo(meta);if(reviewId&&source?.metadata)meta=source.metadata;
+    let meta=metadata();const automatic=!reviewId&&!sourceVideoId&&$('auto-import').checked;let source=sourceVideoId?await api.rescanSource(sourceVideoId):reviewId?await api.reviewImport(reviewId):fromPhone?await receivePhone(meta):await api.importVideo(meta);if((reviewId||sourceVideoId)&&source?.metadata)meta=source.metadata;
     while(source){
       const result=await trimImport(meta,source,{automatic});
       if(result?.cancelAll){stopped=true;break;}
@@ -66,10 +71,20 @@ async function importVideo(fromPhone=false,reviewId=null){
   if(failure)throw failure;
 }
 on('import','click',()=>importVideo());on('library-import','click',()=>importVideo());on('phone-import','click',()=>importVideo(true));on('library-phone','click',()=>importVideo(true));
+on('retain-original','change',async()=>{try{available();await api.setRetainOriginal($('retain-original').checked);}catch(e){$('retain-original').checked=await api.retainOriginal();throw e;}});
+on('open-source','click',()=>{available();return api.openSource(selected.id);});
+on('rescan-source','click',()=>importVideo(false,null,selected.id));
+async function renderSource(id){
+  $('open-source').hidden=$('rescan-source').hidden=true;$('source-info').textContent='正在读取原片信息…';
+  try{const source=await api.sourceInfo(id);if(selected?.id!==id)return;
+    $('source-info').textContent=source?`完整原片：${source.name} · ${(source.bytes/1024/1024).toFixed(1)} MB · 删除剪辑仍保留原片。`:'本条记录没有保留完整原片。需要重新导入外部原文件并开启“导入时保留原片”。';
+    $('open-source').hidden=$('rescan-source').hidden=!source;
+  }catch(e){if(selected?.id===id)$('source-info').textContent=e.message;}
+}
 function renderLibrary(){const list=videos.filter(v=>(!$('filter-angle').value||v.angle===$('filter-angle').value)&&(!$('filter-status').value||($('filter-status').value==='reference'?v.is_reference:$('filter-status').value==='analyzed'?!!v.analysis:!v.analysis))).sort((a,b)=>b.is_reference-a.is_reference);$('library-grid').innerHTML=list.length?list.map(v=>`<button class="video-card" data-video="${esc(v.id)}"><div class="thumb">${v.thumbnail?`<img src="studio://app/thumbnail/${encodeURIComponent(v.id)}" loading="lazy" alt="${esc(v.title)}">`:`<video src="${media(v.id)}#t=0.1" muted preload="metadata"></video>`}<span class="badge">${angleName(v.angle)}</span></div><div class="card-info"><h3>${v.is_reference?'★ ':''}${esc(v.title)}</h3><p>${esc(v.club)} · ${esc(v.setup)}</p><div class="card-bottom"><span>${shotStamp(v)}</span><span>${v.is_reference?'参考挥杆':v.analysis?.markers?.confirmed?'已确认分析':v.analysis?'待确认关键时刻':'待分析'} ↗</span></div></div></button>`).join(''):'<div class="empty"><h2>把第一段挥杆留在这里</h2><p>导入手机或电脑中的视频，开始建立你的动作档案。</p></div>';$('library-grid').querySelectorAll('[data-video]').forEach(b=>b.onclick=()=>openVideo(b.dataset.video).catch(e=>toast(e.message,true)));}
 on('filter-angle','change',renderLibrary);on('filter-status','change',renderLibrary);on('back-library','click',()=>showPage('library'));
-function loadVideo(el,url){return new Promise((resolve,reject)=>{const done=()=>{cleanup();resolve();},fail=()=>{cleanup();reject(Error('无法解码这个视频。请使用 H.264 MP4 或 WebM 格式；原片已保留在资料库。'));};const timer=setTimeout(fail,15000);const cleanup=()=>{clearTimeout(timer);el.removeEventListener('loadeddata',done);el.removeEventListener('error',fail);};el.addEventListener('loadeddata',done);el.addEventListener('error',fail);el.src=url;el.load();});}
-async function openVideo(id){available();selected=videos.find(v=>v.id===id);if(!selected)throw Error('找不到视频。');showPage('analysis');$('notes').value=selected.notes||'';renderAnalysis();renderStage();renderObservations();try{await loadVideo($('player'),media(id));$('clip-start').value=selected.analysis?.clip.start??0;const duration=selected.duration||$('player').duration;if(!Number.isFinite(duration)){$('player').currentTime=1e6;await new Promise(r=>$('player').addEventListener('seeked',r,{once:true}));$('player').currentTime=0;}$('clip-end').value=selected.analysis?.clip.end??Math.min(10,selected.duration||$('player').duration).toFixed(2);$('player').playbackRate=+$('speed').value;}catch(e){$('analysis-status').textContent=e.message;toast(e.message,true);}}
+function loadVideo(el,url){return new Promise((resolve,reject)=>{const done=()=>{cleanup();resolve();},fail=()=>{cleanup();reject(Error('无法解码这个视频。请检查文件，或使用 H.264 MP4 / WebM 格式重新导入。'));};const timer=setTimeout(fail,15000);const cleanup=()=>{clearTimeout(timer);el.removeEventListener('loadeddata',done);el.removeEventListener('error',fail);};el.addEventListener('loadeddata',done);el.addEventListener('error',fail);el.src=url;el.load();});}
+async function openVideo(id){available();selected=videos.find(v=>v.id===id);if(!selected)throw Error('找不到视频。');void renderSource(id);showPage('analysis');$('notes').value=selected.notes||'';renderAnalysis();renderStage();renderObservations();try{await loadVideo($('player'),media(id));$('clip-start').value=selected.analysis?.clip.start??0;const duration=selected.duration||$('player').duration;if(!Number.isFinite(duration)){$('player').currentTime=1e6;await new Promise(r=>$('player').addEventListener('seeked',r,{once:true}));$('player').currentTime=0;}$('clip-end').value=selected.analysis?.clip.end??Math.min(10,selected.duration||$('player').duration).toFixed(2);$('player').playbackRate=+$('speed').value;}catch(e){$('analysis-status').textContent=e.message;toast(e.message,true);}}
 function metricHTML(title,value,unit,note){return `<div class="metric"><label>${title}</label><strong>${value}<span class="caption"> ${unit}</span></strong><small>${note}</small></div>`;}
 const FREEZE_REASON_TEXT={NO_SETTLED_WINDOW:'起杆前没有找到持续静止段。',CLIP_STARTS_DURING_SETTLE:'片段开始时已经站定，站定起点被截断。',INSUFFICIENT_PREROLL:'起杆前持续静止的时间太短。',POSE_GAP:'静止段中有较长的姿态缺失。',TIMEBASE_UNKNOWN:'时间基线未确认，无法换算真实时长。',MARKERS_UNCONFIRMED:'确认关键时刻后才计算。',ORDER_INVALID:'站定点不早于起杆时刻。'};
 function freezeNote(a,m){if(m?.freezeDuration!=null)return '从站定完成到起杆离位的真实时长；只记录时长，不判断长短。';return FREEZE_REASON_TEXT[m?.freezeReason]||'暂时无法测量冻结时长。';}

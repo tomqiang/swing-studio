@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { stageSource } = require('./source-archive.cjs');
 const FFMPEG = path.join(__dirname,'vendor','ffmpeg.exe');
 function run(args,{signal,onProgress,timeout=300000}={}) {
   return new Promise((resolve,reject)=>{
@@ -92,7 +93,7 @@ class Importer {
   async begin(file,metadata){
     if(this.pending)throw Error('请先完成或取消当前导入。');
     const stat=await fs.stat(file);if(!stat.isFile()||!stat.size||stat.size>2*1024**3||!['.mp4','.mov','.m4v','.webm'].includes(path.extname(file).toLowerCase()))throw Error('请选择 2 GB 以内的 MP4、MOV、M4V 或 WebM 视频。');
-    const p={file,metadata,owner:this.store.needUser().id,token:randomUUID(),controller:new AbortController(),progress:0};this.pending=p;
+    const p={file,metadata,retainOriginal:this.store.retainOriginal(),owner:this.store.needUser().id,token:randomUUID(),controller:new AbortController(),progress:0};this.pending=p;
     try{const info=await probeInfo(file,p.controller.signal);p.duration=info.duration;p.capturedAt=info.capturedAt;p.fps=info.fps;this.need(p.token);return {token:p.token,name:path.basename(file),duration:p.duration,capturedAt:p.capturedAt,fps:p.fps};}
     catch(e){if(this.pending===p)this.pending=null;throw e;}
   }
@@ -113,7 +114,7 @@ class Importer {
       return range;
     }).sort((a,b)=>a.start-b.start);
     for(let i=1;i<selected.length;i++)if(Math.abs(selected[i].start-selected[i-1].start)<.02&&Math.abs(selected[i].end-selected[i-1].end)<.02)throw Error('有重复片段，请取消重复选择。');
-    this.processing=true;let finish;this.idle=new Promise(resolve=>finish=resolve);p.progress=0;p.completed=0;p.total=selected.length;let dir;
+    this.processing=true;let finish;this.idle=new Promise(resolve=>finish=resolve);p.progress=0;p.completed=0;p.total=selected.length;let dir,archived,committed=false;
     try{
       dir=await fs.mkdtemp(path.join(this.store.root,'.import-'));const clips=[];
       for(const [index,range] of selected.entries()){
@@ -126,8 +127,11 @@ class Importer {
         if(thumb.code!==0)throw Error('生成预览图失败，本批次未保存。');
         clips.push({file:output,thumbnail,duration,...range});p.completed=index+1;
       }
-      this.need(token);const ids=this.store.saveProcessedBatch(clips,{...p.metadata,captured_at:p.capturedAt,captured_source:p.capturedAt?'embedded':'unknown',source_fps:p.fps??null},p.originalName||path.basename(p.file));this.pending=null;return ids;
-    }finally{try{if(dir)await fs.rm(dir,{recursive:true,force:true});}finally{this.processing=false;finish();}}
+      if(p.retainOriginal||p.retainedSourceId)archived=await stageSource(this.store,p.file,p.originalName||path.basename(p.file),p.controller.signal);
+      this.need(token);if(p.controller.signal.aborted)throw Error('已取消剪辑。');
+      const ids=this.store.saveProcessedBatch(clips,{...p.metadata,captured_at:p.capturedAt,captured_source:p.capturedAt?'embedded':'unknown',source_fps:p.fps??null},p.originalName||path.basename(p.file),archived?.record);
+      committed=true;this.pending=null;return ids;
+    }finally{try{if(!committed&&archived?.newFile)await fs.rm(archived.newFile,{force:true});if(dir)await fs.rm(dir,{recursive:true,force:true});}finally{this.processing=false;finish();}}
   }
   cancel(token){const p=this.need(token);p.controller.abort();this.pending=null;}
   close(){this.pending?.controller.abort();this.pending=null;}
