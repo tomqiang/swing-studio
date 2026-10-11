@@ -4,6 +4,15 @@ test('clip bounds reject invalid, reversed, overlong and non-finite selections',
   for(const [start,end] of [[-1,2],[2,1],[0,21],[0,10.2],[NaN,2],[0,.1]])assert.throws(()=>clipRange(start,end,10));
   assert.deepEqual(clipRange(2,5,10),{start:2,end:5});
 });
+test('frame rate parsing reads the video stream fps and never guesses',()=>{
+  const {parseFrameRate}=require('../importer.cjs');
+  const info=['Input #0, mov,mp4,m4a,3gp,3g2,mj2, from \'clip.mp4\':','  Duration: 00:00:06.11, start: 0.000000, bitrate: 13000 kb/s','  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1080x1920, 13100 kb/s, 29.97 fps, 29.97 tbr, 600 tbn (default)','  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)'].join('\n');
+  assert.equal(parseFrameRate(info),29.97);
+  assert.equal(parseFrameRate('  Stream #0:0: Video: hevc, yuv420p, 1920x1080, 240 fps, 240 tbr, 90k tbn'),240);
+  assert.equal(parseFrameRate('  Stream #0:0: Audio: aac, 48000 Hz'),null);
+  assert.equal(parseFrameRate('no streams at all'),null);
+  assert.equal(parseFrameRate(''),null);
+});
 test('real trimming cuts between keyframes, preserves source, isolates preview and cleans cancellation',async()=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'swing-trim-')),store=new Store(dir),importer=new Importer(store),ffmpeg=path.resolve(__dirname,'../vendor/ffmpeg.exe');
   try{

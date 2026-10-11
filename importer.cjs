@@ -24,13 +24,23 @@ function embeddedCaptureTime(stderr){
   for(const [,raw] of values){const timestamp=Date.parse(raw);if(Number.isFinite(timestamp)&&timestamp>=Date.UTC(1970,0,2)&&timestamp<=Date.now()+86400000)return new Date(timestamp).toISOString();}
   return null;
 }
+function parseFrameRate(stderr){
+  // ffmpeg -i reports the stream rate on the Video line ("... 30 fps, ...").
+  // Take the first Video stream's fps; return null when absent, never guess.
+  const line=String(stderr).split('\n').find(l=>/Stream #.*Video:/.test(l));
+  if(!line)return null;
+  const match=line.match(/(\d+(?:\.\d+)?)\s*fps/);
+  if(!match)return null;
+  const fps=+match[1];
+  return Number.isFinite(fps)&&fps>0&&fps<=960?fps:null;
+}
 async function probeInfo(file,signal){
   const {stderr}=await run(['-protocol_whitelist','file,pipe','-i',file],{signal,timeout:20000});
   const match=stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
   if(!match||!stderr.includes('Video:'))throw Error('无法读取视频时长，请先转换成 H.264 MP4。');
   const duration=+match[1]*3600 + +match[2]*60 + +match[3];
   if(!Number.isFinite(duration)||duration<=0)throw Error('视频没有有效画面。');
-  return {duration,capturedAt:embeddedCaptureTime(stderr)};
+  return {duration,capturedAt:embeddedCaptureTime(stderr),fps:parseFrameRate(stderr)};
 }
 async function probe(file,signal){return (await probeInfo(file,signal)).duration;}
 function clipRange(start,end,duration){
@@ -83,7 +93,7 @@ class Importer {
     if(this.pending)throw Error('请先完成或取消当前导入。');
     const stat=await fs.stat(file);if(!stat.isFile()||!stat.size||stat.size>2*1024**3||!['.mp4','.mov','.m4v','.webm'].includes(path.extname(file).toLowerCase()))throw Error('请选择 2 GB 以内的 MP4、MOV、M4V 或 WebM 视频。');
     const p={file,metadata,owner:this.store.needUser().id,token:randomUUID(),controller:new AbortController(),progress:0};this.pending=p;
-    try{const info=await probeInfo(file,p.controller.signal);p.duration=info.duration;p.capturedAt=info.capturedAt;this.need(p.token);return {token:p.token,name:path.basename(file),duration:p.duration,capturedAt:p.capturedAt};}
+    try{const info=await probeInfo(file,p.controller.signal);p.duration=info.duration;p.capturedAt=info.capturedAt;p.fps=info.fps;this.need(p.token);return {token:p.token,name:path.basename(file),duration:p.duration,capturedAt:p.capturedAt,fps:p.fps};}
     catch(e){if(this.pending===p)this.pending=null;throw e;}
   }
   async commit(token,start,end){return (await this.commitBatch(token,[{start,end}]))[0];}
@@ -116,11 +126,11 @@ class Importer {
         if(thumb.code!==0)throw Error('生成预览图失败，本批次未保存。');
         clips.push({file:output,thumbnail,duration,...range});p.completed=index+1;
       }
-      this.need(token);const ids=this.store.saveProcessedBatch(clips,{...p.metadata,captured_at:p.capturedAt,captured_source:p.capturedAt?'embedded':'unknown'},p.originalName||path.basename(p.file));this.pending=null;return ids;
+      this.need(token);const ids=this.store.saveProcessedBatch(clips,{...p.metadata,captured_at:p.capturedAt,captured_source:p.capturedAt?'embedded':'unknown',source_fps:p.fps??null},p.originalName||path.basename(p.file));this.pending=null;return ids;
     }finally{try{if(dir)await fs.rm(dir,{recursive:true,force:true});}finally{this.processing=false;finish();}}
   }
   cancel(token){const p=this.need(token);p.controller.abort();this.pending=null;}
   close(){this.pending?.controller.abort();this.pending=null;}
   whenIdle(){return this.idle||Promise.resolve();}
 }
-module.exports={Importer,clipRange,probe,probeInfo,embeddedCaptureTime,validateDetectionReport,manualReport};
+module.exports={Importer,clipRange,probe,probeInfo,embeddedCaptureTime,parseFrameRate,validateDetectionReport,manualReport};

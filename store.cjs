@@ -22,7 +22,7 @@ class Store {
     if (!columns.includes('angle_note')) this.db.exec("ALTER TABLE videos ADD COLUMN angle_note TEXT NOT NULL DEFAULT ''");
     if (!columns.includes('captured_at')) this.db.exec('ALTER TABLE videos ADD COLUMN captured_at TEXT');
     if (!columns.includes('captured_source')) this.db.exec("ALTER TABLE videos ADD COLUMN captured_source TEXT NOT NULL DEFAULT 'unknown'");
-    for(const [name,type] of [['storage',"TEXT NOT NULL DEFAULT 'videos'"],['source_name','TEXT'],['source_start','REAL'],['source_end','REAL'],['batch_id','TEXT'],['thumbnail','INTEGER NOT NULL DEFAULT 0']])if(!columns.includes(name))this.db.exec(`ALTER TABLE videos ADD COLUMN ${name} ${type}`);
+    for(const [name,type] of [['storage',"TEXT NOT NULL DEFAULT 'videos'"],['source_name','TEXT'],['source_start','REAL'],['source_end','REAL'],['batch_id','TEXT'],['thumbnail','INTEGER NOT NULL DEFAULT 0'],['source_fps','REAL']])if(!columns.includes(name))this.db.exec(`ALTER TABLE videos ADD COLUMN ${name} ${type}`);
     this.db.exec('CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
     // Task 1: immutable detection evidence. One row per import candidate;
     // raw detected_* fields are never overwritten by later user corrections,
@@ -74,6 +74,9 @@ class Store {
       this.db.prepare('UPDATE videos SET storage=? WHERE id=?').run(storage,id);
       this.db.prepare('UPDATE videos SET angle_source=?,angle_note=? WHERE id=?').run(metadata.angle_source==='auto'?'auto':'manual',text(metadata.angle_note,240),id);
       this.db.prepare('UPDATE videos SET captured_at=?,captured_source=? WHERE id=?').run(capturedAt,capturedAt?(metadata.captured_source==='embedded'?'embedded':'manual'):'unknown',id);
+      // Source stream frame rate from the importer probe (Task 2 time
+      // baseline). Null when the probe could not parse one; never guessed.
+      if (Number.isFinite(metadata.source_fps)) this.db.prepare('UPDATE videos SET source_fps=? WHERE id=?').run(metadata.source_fps,id);
     } catch(e) { fs.rmSync(dest, { force: true }); throw e; }
     return id;
   }
