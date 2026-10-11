@@ -1,0 +1,124 @@
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, session, shell } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+const { Readable } = require('node:stream');
+const { pathToFileURL } = require('node:url');
+const { Store, MAX_VIDEO } = require('./store.cjs');
+const { Importer } = require('./importer.cjs');
+const { PhoneTransfer } = require('./phone-transfer.cjs');
+const { ImportQueue } = require('./import-queue.cjs');
+const { PendingImports } = require('./pending-imports.cjs');
+protocol.registerSchemesAsPrivileged([{ scheme: 'studio', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }]);
+const dataRoot = process.env.SWING_STUDIO_DATA || path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'SwingStudio');
+fs.mkdirSync(dataRoot, { recursive: true });
+app.setPath('userData', dataRoot);
+let store, win, importer, phone, importQueue, pendingImports;
+function handle(name, fn) {
+  ipcMain.handle(name, async (event, ...args) => {
+    if (event.senderFrame?.url !== 'studio://app/renderer/index.html') return { ok: false, error: '无法访问。' };
+    try { return { ok: true, value: await fn(...args) }; } catch(e) { console.error(name, e.message); return { ok: false, error: e.message }; }
+  });
+}
+app.whenReady().then(async () => {
+  store = new Store(dataRoot);
+  importer = new Importer(store);
+  phone = new PhoneTransfer(dataRoot);
+  importQueue = new ImportQueue(importer,()=>store.needUser());
+  pendingImports = new PendingImports(store);
+  protocol.handle('studio', async request => {
+    try {
+      const url = new URL(request.url);
+      let file;
+      if(url.hostname==='app'&&url.pathname.startsWith('/thumbnail/'))return net.fetch(pathToFileURL(store.thumbnailFile(url.pathname.slice(11))).href);
+      if (url.hostname === 'app' && (url.pathname.startsWith('/media/') || url.pathname.startsWith('/import/'))) {
+        file = url.pathname.startsWith('/import/') ? importer.need(url.pathname.slice(8)).file : store.file(url.pathname.slice(7));
+        const size=fs.statSync(file).size,range=request.headers.get('range');
+        let start=0,end=size-1,status=200;
+        if(range){const m=/^bytes=(\d*)-(\d*)$/.exec(range);if(!m)return new Response('',{status:416});
+          start=m[1]?Number(m[1]):Math.max(0,size-Number(m[2]));end=m[1]&&m[2]?Math.min(Number(m[2]),size-1):size-1;status=206;
+          if(start>end||start>=size)return new Response('',{status:416,headers:{'Content-Range':`bytes */${size}`}});
+        }
+        const headers={'Content-Type':path.extname(file)==='.webm'?'video/webm':'video/mp4','Content-Length':String(end-start+1),'Accept-Ranges':'bytes','Cache-Control':'no-store'};
+        if(status===206)headers['Content-Range']=`bytes ${start}-${end}/${size}`;
+        return new Response(request.method==='HEAD'?null:Readable.toWeb(fs.createReadStream(file,{start,end})),{status,headers});
+      }
+      else if (url.hostname === 'app') {
+        const relative = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+        if (!/^(renderer|vendor|models)\//.test(relative)) return new Response('', { status: 403 });
+        file = path.resolve(__dirname, relative);
+        const rel = path.relative(__dirname, file);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) return new Response('', { status: 403 });
+      } else return new Response('', { status: 404 });
+      return await net.fetch(pathToFileURL(file).href, { headers: request.headers.has('range') ? { Range: request.headers.get('range') } : {} });
+    } catch { return new Response('Not found', { status: 404 }); }
+  });
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const allowed=permission === 'media' && contents === win?.webContents && details.requestingUrl?.startsWith('studio://app/') && !(details.mediaTypes || []).includes('audio');
+    if(process.env.SWING_CAMERA_DIAGNOSTICS==='1')console.log('CAMERA_PERMISSION',JSON.stringify({permission,details,url:contents?.getURL(),allowed}));
+    callback(!!allowed);
+  });
+  session.defaultSession.setPermissionCheckHandler((contents, permission, origin) => contents === win?.webContents && permission === 'media' && origin.startsWith('studio://app'));
+  handle('profiles', () => store.profiles());
+  handle('current-profile', () => store.needUser());
+  handle('select-profile', id => {if(importer.pending||importer.processing||phone.current||importQueue.current)throw Error('请先完成或取消视频导入。');return store.selectProfile(id);});
+  handle('videos', () => store.list());
+  handle('import', async metadata => {
+    if(importer.pending||importer.processing||phone.current||importQueue.current)throw Error('请先完成或取消当前导入。');
+    const owner = store.needUser().id;
+    const result = await dialog.showOpenDialog(win, { title: '导入挥杆视频', filters: [{ name: '视频', extensions: ['mp4','mov','webm','m4v'] }], properties: ['openFile','multiSelections'] });
+    if (result.canceled || !result.filePaths[0]) return null;
+    if (store.needUser().id !== owner) throw Error('用户已切换，请重新导入。');
+    return importQueue.start(result.filePaths, metadata);
+  });
+  handle('commit-import', (token,start,end) => importer.commit(token,start,end));
+  handle('commit-import-batch', async(token,ranges) => {const ids=await importer.commitBatch(token,ranges);if(importQueue.current?.reviewId)await pendingImports.remove(importQueue.current.reviewId);return ids;});
+  handle('pending-imports',()=>pendingImports.list());
+  handle('defer-import',async reason=>{
+    const q=importQueue.current;if(!q||q.owner!==store.needUser().id||q.index<1||importer.processing)throw Error('当前视频不可转入待处理。');
+    const index=q.index,pending=importer.pending,id=q.reviewId||await pendingImports.keep(q.files[index-1],q.metadata,reason);
+    if(importQueue.current===q&&q.index===index&&importer.pending===pending){importer.close();await importer.whenIdle();}return id;
+  });
+  handle('review-import',async id=>{
+    if(phone.current||importQueue.current||importer.pending||importer.processing)throw Error('请先结束当前导入。');
+    const row=pendingImports.get(id),source=await importQueue.start([row.file],row.metadata);importQueue.current.reviewId=id;
+    if(importer.pending)importer.pending.originalName=row.name;return {...source,name:row.name,metadata:row.metadata};
+  });
+  handle('cancel-import', async token => {importer.cancel(token);await importer.whenIdle();});
+  handle('next-import', async()=>{const next=await importQueue.next();if(!next&&phone.current)await phone.stop();return next;});
+  handle('end-import-queue',async()=>{await importQueue.stop();if(phone.current)await phone.stop();});
+  handle('import-progress', token => importer.need(token).progress);
+  handle('phone-start', metadata => {if(importer.pending||importer.processing||importQueue.current)throw Error('请先完成当前剪辑。');return phone.start(store.needUser(),metadata);});
+  handle('phone-status', () => phone.status());
+  handle('phone-import', async()=>{const source=phone.take(store.needUser());try{return await importQueue.start(source.files||[source.file],source.metadata);}catch(e){await phone.stop();throw e;}});
+  handle('phone-stop', () => phone.stop());
+  handle('save-recording', (bytes, metadata) => {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_VIDEO) throw Error('录像文件过大。');
+    return store.save(Buffer.from(bytes), '.webm', metadata);
+  });
+  handle('update', (id, changes) => store.update(id, changes));
+  handle('delete', async id => {
+    const row = store.get(id), owner = store.needUser().id;
+    const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['保留','删除'], defaultId: 0, cancelId: 0, title: '删除视频', message: `删除“${row.title}”及分析记录？`, detail: '只删除资料库副本，不会删除你导入前的原文件。' });
+    if (choice.response === 1 && store.needUser().id === owner) { store.delete(id); return true; } return false;
+  });
+  handle('export', async id => {
+    const row = store.get(id), file = store.file(id);
+    const result = await dialog.showSaveDialog(win, { title: '导出原视频', defaultPath: `swing-${row.created.slice(0,10)}${row.ext}` });
+    if (result.canceled) return false;
+    fs.copyFileSync(file, result.filePath); return true;
+  });
+  handle('data-folder', () => { store.needUser(); return shell.openPath(dataRoot); });
+  handle('study-source', key => {
+    const sources={book:'https://www.simonandschuster.com/books/Ben-Hogans-Five-Lessons/Ben-Hogan/9781668024119',hogan:'https://www.golfdigest.com/story/how-to-develop-a-swing-that-repeats',outline:'https://www.perlego.com/book/5537071/ben-hogans-five-lessons-the-modern-fundamentals-of-golf-pdf'};
+    if(!Object.hasOwn(sources,key))throw Error('未知的教学来源。');return shell.openExternal(sources[key]);
+  });
+  handle('processed-folder', () => shell.openPath(store.processedFolder()));
+  win = new BrowserWindow({ show: process.env.SWING_STUDIO_TEST !== '1', width: 1440, height: 980, minWidth: 1000, minHeight: 740, backgroundColor: '#111916', icon: path.join(__dirname,'renderer/icon.png'), title: 'Swing Studio · 挥杆实验室', autoHideMenuBar: true, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true } });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', event => event.preventDefault());
+  await win.loadURL('studio://app/renderer/index.html');
+});
+app.on('window-all-closed', () => app.quit());
+let cleaningUp=false;
+app.on('before-quit',event=>{if(phone?.current&&!cleaningUp){event.preventDefault();cleaningUp=true;importQueue.stop().then(()=>phone.stop()).catch(()=>{}).finally(()=>app.quit());}});
+app.on('will-quit', () => {importer?.close();store?.close();});
