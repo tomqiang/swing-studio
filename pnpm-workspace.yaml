@@ -1,3 +1,6 @@
-allowBuilds:
-  electron: true
-  ffmpeg-static: set this to true or false
+packages:
+  - '.'
+onlyBuiltDependencies:
+  - electron
+  - ffmpeg-static
+  - tesseract.js
