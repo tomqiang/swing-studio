@@ -57,7 +57,15 @@ Two full backups are retained locally: before closure (including a 560,352-byte 
 
 On new forensic copies, removing stale SHM did not fix the first backup. WAL header/frame salts and rolling checksums validated; every committed snapshot was materialized and checked using SQLite integrity_check. None yielded a valid complete library. The WAL depends on base pages absent from the old 6-page main file. Some damaged-index counts suggested rows, but table reads did not verify them; they are **not recovered videos or analyses**. This is evidence of an incomplete/inconsistent DB+WAL set, not a proven diagnosis of its original cause. WAL interpretation follows the [SQLite file format](https://www.sqlite.org/fileformat2.html#walformat).
 
-No live repair, file replacement, guessed user assignments, or invented historical analysis was performed. Further full recovery needs a consistent earlier DB backup (including relevant WAL), or an explicitly reviewed plan to reimport the existing clips with missing metadata left unknown. Migration acceptance remains blocked. The user should avoid using the integration build against this library until that is resolved.
+No live repair, file replacement, guessed user assignments, or invented historical analysis was performed. Migration acceptance remains blocked. The user should avoid using the integration build against this library until that is resolved.
+
+### Follow-up recovery — 2026-10-11
+
+A further audit copied and read 68 project database candidates; none contained verified rows matching the nine existing clip IDs. Downloaded the official SQLite Windows CLI and verified its published SHA3-256 checksum, then ran [SQLite `.recover`](https://www.sqlite.org/recovery.html) with `--ignore-freelist` on forensic WAL snapshots only. This salvaged **7 candidate video records**, including **2 readable historical analysis JSON values**. The reconstructed candidate DB passes integrity_check, but remains a recovery candidate, not a production restore.
+
+All seven IDs, owner-folder IDs and byte sizes match existing media. All **9/9 clips fully decode with ffmpeg without errors**, and all **9/9 SHA-256 hashes match the untouched live files**. The two analysis JSON values contain 135 and 183 frames, with finite, ordered timestamps. This validates readability and linkage, not the accuracy of those historical measurements.
+
+Profile names were not recovered. A local thumbnail review groups records by original owner ID: group A has 4 files and 4 recovered records; group B has 5 files and 3 recovered records. The user must identify which group is 布布/一二 before constructing a usable restored library. The other two clips have no verified metadata and are retained without automatic reimport or fabricated dates/analysis. Recovery data, HTML preview and verification JSON remain local under the ignored recovery-review directory. No recovery SQL, user data or thumbnails were pushed. A consistent older backup could still improve completeness.
 
 ## Files / outstanding evidence
 
