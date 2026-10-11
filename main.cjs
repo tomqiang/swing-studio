@@ -109,6 +109,8 @@ app.whenReady().then(async () => {
   handle('focus-attempts', sessionId => store.focusAttempts(sessionId));
   handle('focus-attempt-add', attempt => store.addFocusAttempt(attempt));
   handle('focus-session-close', sessionId => store.closePracticeSession(sessionId));
+  handle('stage-observations', stageId => store.stageObservations(stageId));
+  handle('stage-observation-save', observation => store.saveStageObservation(observation));
   handle('delete', async id => {
     const row = store.get(id), owner = store.needUser().id;
     const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['保留','删除'], defaultId: 0, cancelId: 0, title: '删除视频', message: `删除“${row.title}”及分析记录？`, detail: '只删除资料库副本，不会删除你导入前的原文件。' });

@@ -71,6 +71,20 @@ class Store {
       check_performed TEXT, position_result TEXT,
       source TEXT NOT NULL DEFAULT 'manual_confirm',
       supersedes_attempt_id TEXT, created_at TEXT NOT NULL)`);
+    // Segment 2: observation-stage measurements (Stage 2-4). Append-only
+    // records of what was measured on one swing, kept reproducible: values,
+    // the method that produced them, the markers + analysis version they
+    // were computed from, and the camera angle at measurement time. These
+    // stages are observation-only — the table has no verdict column at all,
+    // and saveStageObservation rejects any payload carrying one.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS stage_observations(
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+      stage_id TEXT NOT NULL, method TEXT NOT NULL,
+      video_id TEXT REFERENCES videos(id),
+      status TEXT NOT NULL, reason_code TEXT,
+      values_json TEXT, details_json TEXT, markers_json TEXT,
+      analysis_version TEXT, angle TEXT,
+      created_at TEXT NOT NULL)`);
     // Reuse matching legacy IDs so their video folders and analysis remain intact.
     const insert = this.db.prepare("INSERT OR IGNORE INTO users(id,name,salt,hash,hand) VALUES(?,?, '', '', 'right')");
     for (const name of PROFILE_NAMES) insert.run(randomUUID(), name);
@@ -208,7 +222,7 @@ class Store {
       this.db.prepare('UPDATE videos SET analysis=? WHERE id=?').run(json, id);
     }
   }
-  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('UPDATE focus_attempts SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
+  delete(id) { const file = this.file(id);fs.rmSync(path.join(path.dirname(file),`${id}.jpg`),{force:true});fs.rmSync(file, { force: true }); this.db.prepare('UPDATE detection_reports SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('UPDATE focus_attempts SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('UPDATE stage_observations SET video_id=NULL WHERE video_id=?').run(id); this.db.prepare('DELETE FROM shot_outcomes WHERE video_id=?').run(id); this.db.prepare('DELETE FROM videos WHERE id=?').run(id); }
   // --- Shot outcomes (Task 3) ----------------------------------------------
   // Validate one outcome payload. A carry number is meaningless without its
   // source, and a source without a number carries nothing, so the two are
@@ -296,7 +310,7 @@ class Store {
   }
   focusAttempts(sessionId) {
     this.practiceSession(sessionId); // enforces ownership
-    return this.db.prepare('SELECT * FROM focus_attempts WHERE session_id=? AND user_id=? ORDER BY created_at,id').all(String(sessionId), this.needUser().id);
+    return this.db.prepare('SELECT * FROM focus_attempts WHERE session_id=? AND user_id=? ORDER BY rowid').all(String(sessionId), this.needUser().id);
   }
   addFocusAttempt(attempt) {
     if (!attempt || typeof attempt !== 'object') throw Error('缺少阶段检查记录。');
@@ -342,7 +356,9 @@ class Store {
       const prev = byVideo.get(attempt.video_id);
       if (!prev || String(attempt.created_at) >= String(prev.created_at)) byVideo.set(attempt.video_id, attempt);
     }
-    return [...byVideo.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)));
+    // Stable sort by created_at only; equal timestamps keep insertion (rowid)
+    // order from the queries above. Never tie-break on the random UUID.
+    return [...byVideo.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
   }
   // Close a session and advance the stage in ONE transaction: a session is
   // never half-closed, and the stage streak never moves without its session.
@@ -353,7 +369,7 @@ class Store {
     const stageId = FOCUS_STAGE_IDS[0];
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const attempts = this.db.prepare('SELECT * FROM focus_attempts WHERE session_id=? AND user_id=? ORDER BY created_at,id').all(session.id, this.needUser().id);
+      const attempts = this.db.prepare('SELECT * FROM focus_attempts WHERE session_id=? AND user_id=? ORDER BY rowid').all(session.id, this.needUser().id);
       const counted = this.latestFocusAttempts(attempts).slice(0, FOCUS_SESSION_ATTEMPTS);
       if (counted.length < FOCUS_SESSION_ATTEMPTS) throw Error(`本次练习还差 ${FOCUS_SESSION_ATTEMPTS - counted.length} 杆才满 ${FOCUS_SESSION_ATTEMPTS} 杆，保持打开。`);
       const passes = counted.filter(a => a.verdict === 'PASS').length;
@@ -379,13 +395,67 @@ class Store {
       return { session: this.practiceSession(session.id), evaluation: { status, counted: counted.length, passes, verdicts: counted.map(a => a.verdict) }, state: this.focusStageRow(stageId) };
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
+  // --- Stage observations (segment 2: Stage 2-4, observation mode only) ----
+  // Measurement rules live in renderer/stage-observations.mjs; this layer
+  // only validates and persists. Observation stages NEVER judge: a payload
+  // carrying a verdict is rejected outright, and the focus-stage machinery
+  // above stays Stage 1-only (FOCUS_STAGE_IDS), so an observation can never
+  // advance, clear or re-lock anything.
+  normalizeStageObservation(observation) {
+    if (!observation || typeof observation !== 'object') throw Error('缺少观察记录。');
+    if (observation.verdict !== undefined && observation.verdict !== null) throw Error('观察阶段只记录测量值，不接受任何判定。');
+    if (!OBSERVATION_STAGE_IDS.includes(observation.stageId)) throw Error('未知的观察阶段。');
+    const method = text(observation.method, 64);
+    if (!method) throw Error('观察记录缺少测量方法。');
+    if (!OBSERVATION_STATUSES.includes(observation.status)) throw Error('无效的观察状态。');
+    const reason = observation.reason ?? null;
+    if (reason !== null && !OBSERVATION_REASONS.includes(reason)) throw Error('无效的观察原因。');
+    if (observation.status === 'unmeasurable' && reason === null) throw Error('不可测的观察必须说明原因。');
+    const values = observation.values ?? null;
+    if (values !== null && (typeof values !== 'object' || Array.isArray(values))) throw Error('观察数值无效。');
+    if (observation.status === 'measured') {
+      const any = values && Object.values(values).some(m => m && Number.isFinite(m.value));
+      if (!any) throw Error('状态为已测量的观察至少要有一个数值。');
+    }
+    const json = v => v == null ? null : JSON.stringify(v);
+    if (json(values) && json(values).length > 64 * 1024) throw Error('观察数值过大。');
+    return {
+      stageId: observation.stageId, method,
+      status: observation.status, reason,
+      values, details: observation.details ?? null,
+      markers: observation.markers ?? null,
+      analysisVersion: text(observation.analysisVersion, 64) || null,
+      angle: text(observation.angle, 20) || null,
+    };
+  }
+  stageObservationRow(row) {
+    if (!row) return row;
+    const parse = v => v ? JSON.parse(v) : null;
+    return { ...row, values: parse(row.values_json), details: parse(row.details_json), markers: parse(row.markers_json) };
+  }
+  saveStageObservation(observation) {
+    const o = this.normalizeStageObservation(observation);
+    const video = this.get(observation.videoId); // enforces ownership
+    const id = randomUUID(), now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO stage_observations(id,user_id,stage_id,method,video_id,status,reason_code,values_json,details_json,markers_json,analysis_version,angle,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, this.needUser().id, o.stageId, o.method, video.id, o.status, o.reason,
+      o.values === null ? null : JSON.stringify(o.values), o.details === null ? null : JSON.stringify(o.details),
+      o.markers === null ? null : JSON.stringify(o.markers), o.analysisVersion, o.angle, now);
+    return this.stageObservationRow(this.db.prepare('SELECT * FROM stage_observations WHERE id=?').get(id));
+  }
+  stageObservations(stageId) {
+    if (!OBSERVATION_STAGE_IDS.includes(stageId)) throw Error('未知的观察阶段。');
+    return this.db.prepare('SELECT * FROM stage_observations WHERE user_id=? AND stage_id=? ORDER BY rowid').all(this.needUser().id, stageId).map(r => this.stageObservationRow(r));
+  }
   close() { this.db.close(); }
 }
 const OUTCOME_DIRECTIONS = ['left', 'straight', 'right', 'unknown'];
 const OUTCOME_CONTACTS = ['solid', 'thin', 'fat', 'toe', 'heel', 'unknown'];
 const OUTCOME_CARRY_SOURCES = ['launch_monitor', 'measured_course', 'visual_estimate'];
 // Focus stage mirrors of renderer/focus-stage.mjs (STAGE1_CONFIG). Stage 1
-// is the only defined stage; do not invent further stages here.
+// is the only FOCUS stage; Stage 2-4 below are observation stages (mirrors
+// of renderer/stage-observations.mjs) and deliberately never enter this
+// session/attempt machinery.
 const FOCUS_STAGE_IDS = ['stage1-waist-takeaway'];
 const FOCUS_RULE_VERSION = 'focus-stage-1';
 const FOCUS_VERDICTS = ['PASS', 'FAIL', 'UNCERTAIN'];
@@ -395,4 +465,8 @@ const FOCUS_POSITION_VALUES = ['outside_ok', 'clubhead_inside', 'clubface_sky', 
 const FOCUS_SESSION_ATTEMPTS = 3;
 const FOCUS_SESSION_PASS_COUNT = 2;
 const FOCUS_SESSIONS_TO_CLEAR = 2;
-module.exports = { Store, MAX_VIDEO, OUTCOME_DIRECTIONS, OUTCOME_CONTACTS, OUTCOME_CARRY_SOURCES, FOCUS_STAGE_IDS, FOCUS_VERDICTS, FOCUS_REASONS };
+// Observation stage mirrors of renderer/stage-observations.mjs.
+const OBSERVATION_STAGE_IDS = ['stage2-top-position', 'stage3-downswing-path', 'stage4-finish-stability'];
+const OBSERVATION_STATUSES = ['measured', 'unmeasurable'];
+const OBSERVATION_REASONS = ['OK', 'NO_MARKERS', 'MARKERS_UNCONFIRMED', 'WRONG_ANGLE', 'ANGLE_LIMITED', 'INSUFFICIENT_KEYPOINTS', 'INSUFFICIENT_FRAMES', 'POSE_GAP', 'CROSSING_NOT_FOUND'];
+module.exports = { Store, MAX_VIDEO, OUTCOME_DIRECTIONS, OUTCOME_CONTACTS, OUTCOME_CARRY_SOURCES, FOCUS_STAGE_IDS, FOCUS_VERDICTS, FOCUS_REASONS, OBSERVATION_STAGE_IDS, OBSERVATION_STATUSES, OBSERVATION_REASONS };
