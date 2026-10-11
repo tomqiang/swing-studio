@@ -35,3 +35,21 @@ test('real trimming cuts between keyframes, preserves source, isolates preview a
     assert.equal(store.list().length,remaining);assert.deepEqual(await fs.readdir(store.processedFolder()),processedFiles);
   }finally{importer.close();store.close();await fs.rm(dir,{recursive:true,force:true});}
 });
+test('importer validates detection report correspondence, enums and ranges',()=>{
+  const {validateDetectionReport,manualReport}=require('../importer.cjs');
+  const range={start:1,end:5};
+  const good={candidateIndex:0,status:'saved',source:'auto',algorithmVersion:'swing-detection-1',model:'pose_landmarker_full',samplingFps:12,aspect:1.78,config:{quality:{minCoverage:.75}},detectedStart:1,detectedEnd:5,beforeAt:1.6,topAt:2.8,impactProxyAt:3.4,quality:.93,wrist:15,startReason:'detected',endReason:'settled',finalStart:1,finalEnd:5,corrections:[]};
+  const normalized=validateDetectionReport(good,0,range,20);
+  assert.equal(normalized.topAt,2.8);assert.equal(normalized.impactProxyAt,3.4);assert.equal(normalized.candidateIndex,0);assert.deepEqual(normalized.config,{quality:{minCoverage:.75}});
+  assert.throws(()=>validateDetectionReport({...good,candidateIndex:1},0,range,20),/顺序/);
+  assert.throws(()=>validateDetectionReport({...good,status:'bogus'},0,range,20),/状态/);
+  assert.throws(()=>validateDetectionReport({...good,startReason:'bogus'},0,range,20),/起点原因/);
+  assert.throws(()=>validateDetectionReport({...good,endReason:'bogus'},0,range,20),/终点原因/);
+  assert.throws(()=>validateDetectionReport({...good,quality:1.5},0,range,20),/质量/);
+  assert.throws(()=>validateDetectionReport({...good,wrist:14},0,range,20),/手腕/);
+  assert.throws(()=>validateDetectionReport({...good,topAt:99},0,range,20),/超出/);
+  assert.throws(()=>validateDetectionReport({...good,finalEnd:5.4},0,range,20),/不一致/);
+  assert.throws(()=>validateDetectionReport({...good,algorithmVersion:''},0,range,20),/算法版本/);
+  assert.throws(()=>validateDetectionReport(null,0,range,20),/缺少/);
+  const manual=manualReport(0,range);assert.equal(manual.status,'manual');assert.equal(manual.source,'manual');assert.equal(manual.topAt,null);assert.equal(manual.startReason,null);assert.equal(manual.finalStart,1);assert.equal(manual.finalEnd,5);
+});

@@ -6,12 +6,12 @@ const invoke = async (name, ...args) => {
 };
 contextBridge.exposeInMainWorld('studio', {
   studySource: key => invoke('study-source', key),
-  pendingImports:()=>invoke('pending-imports'),deferImport:reason=>invoke('defer-import',reason),reviewImport:id=>invoke('review-import',id),
+  pendingImports:()=>invoke('pending-imports'),deferImport:(reason,reports)=>invoke('defer-import',reason,reports),reviewImport:id=>invoke('review-import',id),
   profiles: () => invoke('profiles'), currentProfile: () => invoke('current-profile'), selectProfile: id => invoke('select-profile', id),
   videos: () => invoke('videos'), importVideo: data => invoke('import', data), saveRecording: (bytes, data) => invoke('save-recording', bytes, data),
   commitImport: (token,start,end) => invoke('commit-import',token,start,end), cancelImport: token => invoke('cancel-import',token), importProgress: token => invoke('import-progress',token),
   nextImport: () => invoke('next-import'), endImportQueue: () => invoke('end-import-queue'),
-  commitImportBatch: (token,ranges) => invoke('commit-import-batch',token,ranges), processedFolder: () => invoke('processed-folder'),
+  commitImportBatch: (token,ranges,reports) => invoke('commit-import-batch',token,ranges,reports), processedFolder: () => invoke('processed-folder'),
   startPhone: data => invoke('phone-start',data), phoneStatus: () => invoke('phone-status'), importPhone: () => invoke('phone-import'), stopPhone: () => invoke('phone-stop'),
   update: (id, data) => invoke('update', id, data), delete: id => invoke('delete', id), exportVideo: id => invoke('export', id), dataFolder: () => invoke('data-folder')
 });

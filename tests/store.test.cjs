@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Store } = require('../store.cjs');
+const { PendingImports } = require('../pending-imports.cjs');
 test('fixed profiles, ownership, saved files and remembered profile across restarts', () => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-store-'));
   let store=new Store(dir);
@@ -41,5 +42,70 @@ test('upgrade reuses named profiles and preserves other legacy users and files',
     assert.equal(store.user.id,id);assert.equal(store.user.hand,'left');assert.equal(store.list()[0].notes,'old note');assert.deepEqual(store.list()[0].analysis.frames,[1]);assert.equal(fs.readFileSync(file,'utf8'),'legacy-video');
     assert.deepEqual(store.profiles().map(p=>p.name),['布布','一二']);assert.ok(store.db.prepare("SELECT id FROM users WHERE id='legacy-other'").get());
     assert.throws(()=>store.selectProfile('legacy-other'),/请选择/);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+const reportFixture=(i,over={})=>({candidateIndex:i,status:'saved',source:'auto',algorithmVersion:'swing-detection-1',model:'pose_landmarker_full',samplingFps:12,aspect:1.78,config:{quality:{minCoverage:.75}},detectedStart:1+i*6,detectedEnd:5+i*6,beforeAt:1.5+i*6,topAt:2.8+i*6,impactProxyAt:3.4+i*6,quality:.93,wrist:15,startReason:'detected',endReason:'settled',finalStart:1+i*6,finalEnd:5+i*6,corrections:[],...over});
+
+test('detection reports persist per clip, keep raw values, link deferred imports and isolate users',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-reports-'));let store=new Store(dir);
+  try{
+    const [alice,bob]=store.profiles();
+    const src=path.join(dir,'src.mp4');fs.writeFileSync(src,'clip-bytes');
+    const clips=[0,1].map(i=>({file:src,thumbnail:src,duration:4,start:1+i*6,end:5+i*6,report:reportFixture(i)}));
+    const ids=store.saveProcessedBatch(clips,{angle:'side'},'source.mp4');
+    const r0=store.detectionReportsForVideo(ids[0]);assert.equal(r0.length,1);
+    assert.equal(r0[0].video_id,ids[0]);assert.equal(r0[0].candidate_index,0);
+    assert.equal(r0[0].top_at,2.8);assert.equal(r0[0].impact_proxy_at,3.4);assert.equal(r0[0].before_at,1.5);
+    assert.equal(r0[0].start_reason,'detected');assert.equal(r0[0].end_reason,'settled');
+    assert.equal(r0[0].quality,.93);assert.equal(r0[0].algorithm_version,'swing-detection-1');assert.equal(r0[0].sampling_fps,12);
+    assert.deepEqual(r0[0].config,{quality:{minCoverage:.75}});
+    const r1=store.detectionReportsForVideo(ids[1]);assert.equal(r1.length,1);assert.equal(r1[0].candidate_index,1);assert.equal(r1[0].video_id,ids[1]);
+    // A later correction writes final_* / correction_json only; raw detected_* never moves.
+    const [corrId]=store.saveDetectionReports([reportFixture(0,{detectedEnd:5,finalEnd:5.4,corrections:[{field:'end',from:5,to:5.4,reason:'manual_end'}]})],{videoIds:[ids[0]]});
+    const corr=store.detectionReportsForVideo(ids[0]).find(r=>r.id===corrId);
+    assert.equal(corr.detected_end,5);assert.equal(corr.final_end,5.4);assert.deepEqual(corr.corrections,[{field:'end',from:5,to:5.4,reason:'manual_end'}]);
+    // Manual reports carry null automatic-event fields instead of borrowed ones.
+    const [manualId]=store.saveDetectionReports([{candidateIndex:0,status:'manual',source:'manual',detectedStart:2,detectedEnd:6,finalStart:2,finalEnd:6}],{videoIds:[ids[0]]});
+    const manual=store.detectionReportsForVideo(ids[0]).find(r=>r.id===manualId);
+    assert.equal(manual.status,'manual');assert.equal(manual.top_at,null);assert.equal(manual.impact_proxy_at,null);assert.equal(manual.start_reason,null);assert.equal(manual.end_reason,null);assert.equal(manual.algorithm_version,null);assert.equal(manual.quality,null);
+    assert.throws(()=>store.saveDetectionReports([{candidateIndex:0,status:'bogus'}]),/状态/);
+    assert.throws(()=>store.saveDetectionReports([{candidateIndex:-1}]),/候选序号/);
+    assert.throws(()=>store.saveDetectionReports([{candidateIndex:0,quality:2}]),/质量/);
+    // Deferred: reports survive with the pending record, video_id stays NULL.
+    const pending=new PendingImports(store);
+    const pendingId=await pending.keep(src,{angle:'side'},'候选起点不完整',[reportFixture(0,{status:'deferred',startReason:'clipped'})]);
+    const deferred=store.detectionReportsForPending(pendingId);assert.equal(deferred.length,1);
+    assert.equal(deferred[0].status,'deferred');assert.equal(deferred[0].pending_import_id,pendingId);assert.equal(deferred[0].video_id,null);assert.equal(deferred[0].start_reason,'clipped');
+    // Isolation: the other profile can neither read the video's reports nor the pending ones.
+    store.selectProfile(bob.id);assert.throws(()=>store.detectionReportsForVideo(ids[0]),/找不到/);assert.deepEqual(store.detectionReportsForPending(pendingId),[]);
+    store.selectProfile(alice.id);
+    // Restart: everything is still queryable.
+    store.close();store=new Store(dir);
+    assert.equal(store.detectionReportsForVideo(ids[0]).length,3);
+    assert.equal(store.detectionReportsForPending(pendingId).length,1);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a failed clip rolls back its videos and detection reports together',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-reports-rollback-'));const store=new Store(dir);
+  try{
+    const src=path.join(dir,'src.mp4');fs.writeFileSync(src,'clip-bytes');
+    const clips=[{file:src,thumbnail:src,duration:4,start:0,end:4,report:reportFixture(0)},{file:src,thumbnail:path.join(dir,'missing.jpg'),duration:4,start:5,end:9,report:reportFixture(1)}];
+    assert.throws(()=>store.saveProcessedBatch(clips,{angle:'side'},'x.mp4'));
+    assert.equal(store.list().length,0);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM detection_reports').get().n,0);
+    assert.deepEqual(fs.readdirSync(store.processedFolder()),[]);
+  }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('legacy database without detection_reports migrates and fabricates no history',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'swing-reports-legacy-'));let store=new Store(dir);
+  try{
+    const id=store.save(Buffer.from('legacy'),'.mp4',{angle:'face'});store.close();
+    const {DatabaseSync}=require('node:sqlite');const raw=new DatabaseSync(path.join(dir,'studio.sqlite'));raw.exec('DROP TABLE detection_reports');raw.close();
+    store=new Store(dir);
+    assert.deepEqual(store.detectionReportsForVideo(id),[]);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='detection_reports'").get().n,1);
   }finally{store.close();fs.rmSync(dir,{recursive:true,force:true});}
 });
