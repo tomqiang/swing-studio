@@ -7,6 +7,7 @@ Stage 1 的对错一条条记下来。评估脚本拿这些答案去比 App 存�
 - `manifest.json` —— 真实标注写这里（初始为空）。
 - `manifest.example.json` —— 格式示例，里面的 videoId 是假的，别往这里填。
 - 评估脚本：`scripts/calibration-eval.cjs`。
+- 从已分析视频生成草稿、人工核对后导出及本机归档：[标注工作流](WORKFLOW.md)。
 
 ## 一条标注长什么样
 

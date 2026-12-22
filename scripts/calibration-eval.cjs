@@ -208,10 +208,13 @@ function evaluateCalibration({ samples = [], videos = {}, detectionReports = [],
 
 function validateManifest(manifest) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw Error('标注文件必须是一个 JSON 对象。');
+  if (manifest.kind === 'calibration-draft' || manifest.entries) throw Error('待标注草稿不能作为金标准，请先人工核对并导出标注。');
   if (manifest.samples != null && !Array.isArray(manifest.samples)) throw Error('标注文件的 samples 必须是数组。');
   const samples = [], warnings = [];
   (manifest.samples || []).forEach((s, i) => {
     if (!s || typeof s !== 'object' || typeof s.videoId !== 'string' || !s.videoId) { warnings.push(`samples[${i}] 缺少 videoId，已跳过。`); return; }
+    if (s.reviewStatus != null && s.reviewStatus !== 'reviewed') throw Error(`samples[${i}] 尚未人工核对。`);
+    if (manifest.version >= 2 && (!s.labeledBy?.trim() || !s.labeledAt || s.reviewStatus !== 'reviewed')) throw Error(`samples[${i}] 缺少人工核对记录。`);
     samples.push(s);
   });
   return { samples, warnings };
@@ -232,7 +235,9 @@ function loadCalibrationData(dbPath, { userId = null } = {}) {
 
     const videos = {};
     if (tables.has('videos')) {
-      for (const v of rows(`SELECT id, source_start, analysis FROM videos WHERE 1=1${userFilter('user_id')}`, ...userArgs)) {
+      const columns = new Set(rows('PRAGMA table_info(videos)').map(c => c.name));
+      const sourceStart = columns.has('source_start') ? 'source_start' : 'NULL AS source_start';
+      for (const v of rows(`SELECT id, ${sourceStart}, analysis FROM videos WHERE 1=1${userFilter('user_id')}`, ...userArgs)) {
         let analysis = null;
         if (v.analysis) { try { analysis = JSON.parse(v.analysis); } catch { analysis = null; } }
         videos[v.id] = { source_start: num(v.source_start), analysis };
@@ -296,6 +301,8 @@ function main(argv) {
   try { ({ samples, warnings } = validateManifest(manifest)); }
   catch (e) { console.error(e.message); return 1; }
   for (const w of warnings) console.error(`警告：${w}`);
+  if (manifest.userId && args.user && manifest.userId !== args.user) { console.error('标注档案与 --user 不一致。'); return 1; }
+  args.user = args.user || manifest.userId || null;
   const data = loadCalibrationData(args.db, { userId: args.user });
   const report = evaluateCalibration({ samples, ...data });
   report.meta = {
@@ -307,7 +314,7 @@ function main(argv) {
   console.log(formatSummary(report, { manifestPath: args.manifest, dbPath: args.db }));
   if (args.out) {
     fs.mkdirSync(path.dirname(path.resolve(args.out)), { recursive: true });
-    fs.writeFileSync(args.out, JSON.stringify(report, null, 2) + '\n');
+    fs.writeFileSync(args.out, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
     console.log(`报告已写入：${args.out}`);
   }
   return 0;
