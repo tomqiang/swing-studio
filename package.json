@@ -1,6 +1,6 @@
 {
   "name": "swing-studio",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Local-first golf swing recording and analysis for Windows",
   "main": "main.cjs",
   "private": true,
