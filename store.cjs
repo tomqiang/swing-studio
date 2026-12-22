@@ -24,6 +24,11 @@ class Store {
     if (!columns.includes('captured_source')) this.db.exec("ALTER TABLE videos ADD COLUMN captured_source TEXT NOT NULL DEFAULT 'unknown'");
     for(const [name,type] of [['storage',"TEXT NOT NULL DEFAULT 'videos'"],['source_name','TEXT'],['source_start','REAL'],['source_end','REAL'],['batch_id','TEXT'],['thumbnail','INTEGER NOT NULL DEFAULT 0'],['source_fps','REAL']])if(!columns.includes(name))this.db.exec(`ALTER TABLE videos ADD COLUMN ${name} ${type}`);
     this.db.exec('CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS sources(
+      id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),relative_path TEXT NOT NULL,
+      sha256 TEXT NOT NULL,bytes INTEGER NOT NULL,name TEXT NOT NULL,created_at TEXT NOT NULL,
+      UNIQUE(user_id,sha256))`);
+    if (!columns.includes('source_id')) this.db.exec('ALTER TABLE videos ADD COLUMN source_id TEXT REFERENCES sources(id)');
     // Task 1: immutable detection evidence. One row per import candidate;
     // raw detected_* fields are never overwritten by later user corrections,
     // which live only in final_* / correction_json.
@@ -130,15 +135,40 @@ class Store {
     } catch(e) { fs.rmSync(dest, { force: true }); throw e; }
     return id;
   }
-  saveProcessedBatch(clips,metadata,sourceName){
+  retainOriginal() { return this.db.prepare('SELECT value FROM preferences WHERE key=?').get('retain_original:'+this.needUser().id)?.value==='true'; }
+  setRetainOriginal(value) {
+    if(typeof value!=='boolean')throw Error('原片保留设置无效。');
+    this.db.prepare('INSERT INTO preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('retain_original:'+this.needUser().id,String(value));
+    return value;
+  }
+  source(id) {
+    const row=this.db.prepare('SELECT * FROM sources WHERE id=? AND user_id=?').get(String(id),this.needUser().id);
+    if(!row)throw Error('找不到当前用户的原片。'); return row;
+  }
+  sourceForVideo(id) { const v=this.get(id);return v.source_id?this.source(v.source_id):null; }
+  sourceFile(id) {
+    const row=this.source(id),base=path.resolve(this.root,'sources',this.needUser().id),file=path.resolve(this.root,row.relative_path);
+    const relative=path.relative(base,file);
+    if(!relative||relative.startsWith('..')||path.isAbsolute(relative))throw Error('原片路径无效。');
+    if(!fs.existsSync(file))throw Error('保留的原片已移动或丢失。'); return file;
+  }
+  sourcesFolder(){const dir=path.join(this.root,'sources',this.needUser().id);fs.mkdirSync(dir,{recursive:true});return dir;}
+  sourceReports(id){this.source(id);return this.db.prepare('SELECT d.* FROM detection_reports d JOIN videos v ON v.id=d.video_id WHERE v.source_id=? AND d.user_id=? ORDER BY d.created_at,d.rowid').all(id,this.needUser().id).map(r=>this.detectionReportRow(r));}
+  saveProcessedBatch(clips,metadata,sourceName,retainedSource=null){
     const ids=[],files=[],batch=randomUUID(),created=new Date().toISOString();this.db.exec('BEGIN IMMEDIATE');
     try{
+      if(retainedSource){
+        const s=retainedSource;
+        if(s.user_id!==this.needUser().id||!/^[a-f0-9]{64}$/.test(s.sha256))throw Error('原片归属或校验值无效。');
+        this.db.prepare('INSERT OR IGNORE INTO sources(id,user_id,relative_path,sha256,bytes,name,created_at) VALUES(?,?,?,?,?,?,?)').run(s.id,s.user_id,s.relative_path,s.sha256,s.bytes,s.name,s.created_at);
+      }
       for(const [index,clip] of clips.entries()){
         const title=`${text(metadata.title)||text(path.parse(sourceName).name)||'挥杆练习'} · 第 ${index+1} 杆`;
         const view=clip.view?{angle:clip.view.angle,angle_source:clip.view.source,angle_note:clip.view.reason}:{};
         const id=this.save(clip.file,'.mp4',{...metadata,...view,title,duration:clip.duration},'processed');ids.push(id);files.push(this.file(id));
         const thumb=path.join(path.dirname(this.file(id)),`${id}.jpg`);files.push(thumb);fs.copyFileSync(clip.thumbnail,thumb);
         this.db.prepare('UPDATE videos SET source_name=?,source_start=?,source_end=?,batch_id=?,created=?,thumbnail=1 WHERE id=?').run(text(sourceName,255),clip.start,clip.end,batch,created,id);
+        if(retainedSource)this.db.prepare('UPDATE videos SET source_id=? WHERE id=?').run(retainedSource.id,id);
         // Detection evidence is written in the same transaction as the
         // processed video: a failed clip leaves neither a video nor a report.
         if(clip.report)this.insertDetectionReport(clip.report,{videoId:id,sourceName});

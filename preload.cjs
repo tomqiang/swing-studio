@@ -5,6 +5,8 @@ const invoke = async (name, ...args) => {
   return result.value;
 };
 contextBridge.exposeInMainWorld('studio', {
+  retainOriginal:()=>invoke('retain-original'),setRetainOriginal:value=>invoke('set-retain-original',value),
+  sourceInfo:id=>invoke('source-info',id),openSource:id=>invoke('source-open',id),rescanSource:id=>invoke('source-rescan',id),sourcesFolder:()=>invoke('sources-folder'),
   studySource: key => invoke('study-source', key),
   pendingImports:()=>invoke('pending-imports'),deferImport:(reason,reports)=>invoke('defer-import',reason,reports),reviewImport:id=>invoke('review-import',id),
   profiles: () => invoke('profiles'), currentProfile: () => invoke('current-profile'), selectProfile: id => invoke('select-profile', id),

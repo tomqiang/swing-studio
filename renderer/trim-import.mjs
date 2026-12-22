@@ -11,6 +11,8 @@ function seek(video,t){return new Promise((resolve,reject)=>{
 });}
 export async function trimImport(metadata,preparedSource=null,{automatic=false}={}){
   const source=preparedSource||await api.importVideo(metadata);if(!source)return null;
+  let evidence=$('trim-history');if(!evidence){evidence=document.createElement('details');evidence.id='trim-history';$('trim-name').after(evidence);}evidence.replaceChildren();evidence.hidden=!source.previousReports?.length;
+  if(source.previousReports?.length){const summary=document.createElement('summary');summary.textContent='历史检测记录（原片秒数；重新扫描不会改写历史）';evidence.append(summary);for(const r of source.previousReports){const line=document.createElement('p');line.className='caption';line.textContent=`${r.algorithm_version||'人工'} · 检测 ${r.detected_start??'未知'}–${r.detected_end??'未知'} s · 保存 ${r.final_start??'未知'}–${r.final_end??'未知'} s · ${r.start_reason||''}/${r.end_reason||''}`;evidence.append(line);}}
   const dialog=$('trim-dialog'),video=$('trim-video');let closed=false,scanning=false,saving=false,scanCancelled=false,worker,sequence=0,preview=false,ready=false,candidates=[],active=-1,poll;
   let finish;const result=new Promise(resolve=>finish=resolve);
   const controller=new AbortController(),signal=controller.signal;

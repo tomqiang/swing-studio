@@ -62,6 +62,20 @@ app.whenReady().then(async () => {
   handle('current-profile', () => store.needUser());
   handle('select-profile', id => {if(importer.pending||importer.processing||phone.current||importQueue.current)throw Error('请先完成或取消视频导入。');return store.selectProfile(id);});
   handle('videos', () => store.list());
+  handle('retain-original',()=>store.retainOriginal());
+  handle('set-retain-original',value=>{if(importer.pending||importer.processing||phone.current||importQueue.current)throw Error('请先结束当前导入。');return store.setRetainOriginal(value);});
+  handle('source-info',id=>store.sourceForVideo(id));
+  handle('source-open',async id=>{const source=store.sourceForVideo(id);if(!source)throw Error('这段视频没有保留原片。');const error=await shell.openPath(store.sourceFile(source.id));if(error)throw Error(error);return true;});
+  handle('sources-folder',()=>shell.openPath(store.sourcesFolder()));
+  handle('source-rescan',async id=>{
+    if(importer.pending||importer.processing||phone.current||importQueue.current)throw Error('请先结束当前导入。');
+    const video=store.get(id),source=store.sourceForVideo(id);if(!source)throw Error('这段视频没有保留原片。');
+    const meta={title:source.name,angle:video.angle,angle_source:video.angle_source,club:video.club,setup:video.setup};
+    const previousReports=store.sourceReports(source.id);
+    const prepared=await importQueue.start([store.sourceFile(source.id)],meta);
+    if(importer.pending){importer.pending.originalName=source.name;importer.pending.retainedSourceId=source.id;}
+    return {...prepared,name:source.name,metadata:meta,previousReports};
+  });
   handle('import', async metadata => {
     if(importer.pending||importer.processing||phone.current||importQueue.current)throw Error('请先完成或取消当前导入。');
     const owner = store.needUser().id;
@@ -113,7 +127,7 @@ app.whenReady().then(async () => {
   handle('stage-observation-save', observation => store.saveStageObservation(observation));
   handle('delete', async id => {
     const row = store.get(id), owner = store.needUser().id;
-    const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['保留','删除'], defaultId: 0, cancelId: 0, title: '删除视频', message: `删除“${row.title}”及分析记录？`, detail: '只删除资料库副本，不会删除你导入前的原文件。' });
+    const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['保留','删除'], defaultId: 0, cancelId: 0, title: '删除视频', message: `删除“${row.title}”及分析记录？`, detail: '只删除当前挥杆片段；保留的完整原片仍留在 sources 文件夹，外部原文件也不受影响。' });
     if (choice.response === 1 && store.needUser().id === owner) { store.delete(id); return true; } return false;
   });
   handle('export', async id => {
