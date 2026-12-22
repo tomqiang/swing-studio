@@ -4,6 +4,10 @@ const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { stageSource } = require('./source-archive.cjs');
 const FFMPEG = path.join(__dirname,'vendor','ffmpeg.exe');
+const PREVIEW_PREFIX = '.import-preview-', PREVIEW_TIMEOUT = 30*60*1000;
+// Windows can hold a file briefly after the player lets go of it. A copy that
+// still cannot be removed is cleaned at the next launch.
+const removeDir = dir => fs.rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200}).catch(()=>{});
 function run(args,{signal,onProgress,timeout=300000}={}) {
   return new Promise((resolve,reject)=>{
     const child=spawn(FFMPEG,['-hide_banner','-nostdin',...args],{windowsHide:true,stdio:['ignore','pipe','pipe']});
@@ -97,6 +101,25 @@ class Importer {
     try{const info=await probeInfo(file,p.controller.signal);p.duration=info.duration;p.capturedAt=info.capturedAt;p.fps=info.fps;this.need(p.token);return {token:p.token,name:path.basename(file),duration:p.duration,capturedAt:p.capturedAt,fps:p.fps};}
     catch(e){if(this.pending===p)this.pending=null;throw e;}
   }
+  previewSource(token){const p=this.need(token);return p.previewFile||p.file;}
+  // Electron cannot decode every phone format (often HEVC). Make a temporary
+  // H.264 copy for viewing and scanning only: clips are still cut from the
+  // original file, with the same media times.
+  async preparePreview(token){
+    const p=this.need(token);if(p.previewFile)return true;if(this.processing)throw Error('正在处理这个视频。');
+    this.processing=true;let finish;this.idle=new Promise(resolve=>finish=resolve);p.progress=0;let dir,ready=false;
+    try{
+      dir=await fs.mkdtemp(path.join(this.store.root,PREVIEW_PREFIX));const output=path.join(dir,'preview.mp4');
+      const result=await run(['-y','-protocol_whitelist','file,pipe','-i',p.file,'-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-map_chapters','-1','-vf',"scale='if(gte(iw,ih),min(1280,iw),-2)':'if(gte(iw,ih),-2,min(1280,ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2",'-c:v','libx264','-preset','veryfast','-crf','21','-g','15','-pix_fmt','yuv420p','-fps_mode','vfr','-c:a','aac','-b:a','128k','-movflags','+faststart','-progress','pipe:1',output],{signal:p.controller.signal,timeout:PREVIEW_TIMEOUT,onProgress:t=>p.progress=Math.min(99,Math.round(t/p.duration*100))});
+      if(result.code!==0)throw Error('无法转换这个视频，文件可能不完整。请重新从手机导出，或先转换为 H.264 MP4。');
+      this.need(token);const duration=await probe(output,p.controller.signal);this.need(token);
+      if(Math.abs(duration-p.duration)>Math.max(.5,p.duration*.01))throw Error('转换后的时长与原视频不一致，已停止，请先转换为 H.264 MP4。');
+      p.previewDir=dir;p.previewFile=output;ready=true;return true;
+    }finally{try{if(!ready&&dir)await removeDir(dir);}finally{this.processing=false;finish();}}
+  }
+  discardPreview(p){if(!p?.previewDir)return;const dir=p.previewDir;p.previewDir=p.previewFile=null;const previous=this.idle||Promise.resolve();this.idle=previous.then(()=>removeDir(dir));}
+  // Left behind only if the app was closed or killed while a copy was in use.
+  async removeStalePreviews(){for(const name of await fs.readdir(this.store.root))if(name.startsWith(PREVIEW_PREFIX))await removeDir(path.join(this.store.root,name));}
   async commit(token,start,end){return (await this.commitBatch(token,[{start,end}]))[0];}
   async commitBatch(token,ranges,reports){
     const p=this.need(token);if(this.processing)throw Error('正在保存片段。');
@@ -130,11 +153,11 @@ class Importer {
       if(p.retainOriginal||p.retainedSourceId)archived=await stageSource(this.store,p.file,p.originalName||path.basename(p.file),p.controller.signal);
       this.need(token);if(p.controller.signal.aborted)throw Error('已取消剪辑。');
       const ids=this.store.saveProcessedBatch(clips,{...p.metadata,captured_at:p.capturedAt,captured_source:p.capturedAt?'embedded':'unknown',source_fps:p.fps??null},p.originalName||path.basename(p.file),archived?.record);
-      committed=true;this.pending=null;return ids;
+      committed=true;this.pending=null;this.discardPreview(p);return ids;
     }finally{try{if(!committed&&archived?.newFile)await fs.rm(archived.newFile,{force:true});if(dir)await fs.rm(dir,{recursive:true,force:true});}finally{this.processing=false;finish();}}
   }
-  cancel(token){const p=this.need(token);p.controller.abort();this.pending=null;}
-  close(){this.pending?.controller.abort();this.pending=null;}
+  cancel(token){const p=this.need(token);p.controller.abort();this.pending=null;this.discardPreview(p);}
+  close(){const p=this.pending;p?.controller.abort();this.pending=null;this.discardPreview(p);}
   whenIdle(){return this.idle||Promise.resolve();}
 }
 module.exports={Importer,clipRange,probe,probeInfo,embeddedCaptureTime,parseFrameRate,validateDetectionReport,manualReport};

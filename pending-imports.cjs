@@ -20,6 +20,13 @@ class PendingImports{
     }
     catch(e){await fs.rm(dest,{force:true}).catch(()=>{});throw e;}return id;
   }
+  // Bounds already saved from this source, so a later review does not offer
+  // the same swings again as new ones.
+  markSaved(id,ranges){
+    const r=this.get(id),autoSaved=ranges.map(({start,end})=>({start,end}));
+    this.store.db.prepare('UPDATE pending_imports SET metadata=? WHERE id=? AND user_id=?').run(JSON.stringify({...r.metadata,autoSaved}),id,r.user_id);
+  }
+  setReason(id,reason){const r=this.get(id);this.store.db.prepare('UPDATE pending_imports SET reason=? WHERE id=? AND user_id=?').run(String(reason).slice(0,400),id,r.user_id);}
   async remove(id){const r=this.get(id);await fs.rm(r.file,{force:true});this.store.db.prepare('DELETE FROM pending_imports WHERE id=? AND user_id=?').run(id,r.user_id);}
 }
 module.exports={PendingImports};

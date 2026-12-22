@@ -181,8 +181,35 @@ function freezeMetric(frames, markers, aspect, captureTiming, result) {
   result.freezeDuration = real;
   return null;
 }
+// --- Vertical movement ------------------------------------------------------
+// headTravel mixes up/down with sideways movement. This keeps only the
+// vertical part, for the body centre (shoulder and hip midpoints) and the
+// nose, at the top and near impact, as % of the torso length at address.
+// Positive = higher on screen than at address. It is a 2D screen measure: a
+// moving camera changes it, so it describes and never judges.
+export const RISE_WINDOW = .1;
+export function verticalRise(frames, markers, aspect = 16/9) {
+  const none = { bodyRiseTop: null, headRiseTop: null, bodyRiseImpact: null, headRiseImpact: null };
+  if (![markers?.address, markers?.top, markers?.impact].every(Number.isFinite) || !(markers.address < markers.top && markers.top < markers.impact)) return none;
+  const usable = frames.filter(f => !(f.poseCount > 1) && [11,12,23,24].every(i => good(f.p?.[i])));
+  // The median of nearby frames keeps one jittered keypoint from deciding it.
+  const around = t => {
+    const near = usable.filter(f => Math.abs(f.t - t) <= RISE_WINDOW + 1e-9);
+    if (near.length < 3) return null;
+    const heads = near.filter(f => good(f.p[0]));
+    return {
+      body: median(near.map(f => (f.p[11].y + f.p[12].y + f.p[23].y + f.p[24].y) / 4)),
+      head: heads.length >= 3 ? median(heads.map(f => f.p[0].y)) : null,
+      scale: median(near.map(f => dist(mid(f.p[11],f.p[12]), mid(f.p[23],f.p[24]), aspect))),
+    };
+  };
+  const start = around(markers.address); if (!start || start.scale < .05) return none;
+  const rise = (key, at) => start[key] == null || at?.[key] == null ? null : (start[key] - at[key]) / start.scale * 100;
+  const top = around(markers.top), impact = around(markers.impact);
+  return { bodyRiseTop: rise('body', top), headRiseTop: rise('head', top), bodyRiseImpact: rise('body', impact), headRiseImpact: rise('head', impact) };
+}
 export function metrics(frames, markers, aspect = 16/9, captureTiming = null) {
-  const result = { coverage: 0, headTravel: null, torsoChange: null, backswing: null, downswing: null, tempo: null, freezeDuration: null, freezeReason: null, timingQuality: normalizeCaptureTiming(captureTiming)?.timingQuality ?? null };
+  const result = { coverage: 0, headTravel: null, torsoChange: null, backswing: null, downswing: null, tempo: null, bodyRiseTop: null, headRiseTop: null, bodyRiseImpact: null, headRiseImpact: null, freezeDuration: null, freezeReason: null, timingQuality: normalizeCaptureTiming(captureTiming)?.timingQuality ?? null };
   if (!frames.length) { result.freezeReason = markers?.confirmed ? 'NO_SETTLED_WINDOW' : 'MARKERS_UNCONFIRMED'; return result; }
   const full = frames.filter(f=>f.poseCount!==2&&[0,11,12,23,24].every(i=>good(f.p?.[i])));
   result.coverage = full.length / frames.length;
@@ -205,6 +232,7 @@ export function metrics(frames, markers, aspect = 16/9, captureTiming = null) {
   const tilt = p => Math.atan2((mid(p[11],p[12]).x-mid(p[23],p[24]).x)*aspect, mid(p[23],p[24]).y-mid(p[11],p[12]).y)*180/Math.PI;
   result.headTravel = Math.max(...head);
   result.torsoChange = Math.max(...visible.map(f=>Math.abs(tilt(f.p)-tilt(first))));
+  Object.assign(result, verticalRise(frames, markers, aspect));
   result.backswing = markers.top-markers.address;
   result.downswing = markers.impact-markers.top;
   if (result.downswing >= .1 && result.downswing <= 2 && result.backswing >= .2) result.tempo=result.backswing/result.downswing;

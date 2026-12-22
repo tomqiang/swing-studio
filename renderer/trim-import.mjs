@@ -1,6 +1,6 @@
 import { detectSwingRanges, DETECTION_VERSION, DETECTION_CONFIG } from './swing-detection.mjs';
 import { detectView, angleName } from './view-detection.mjs';
-import { automaticImportPlan } from './auto-import.mjs';
+import { automaticImportPlan, alreadySaved } from './auto-import.mjs';
 import { withPreroll } from './clip-preroll.mjs';
 const $=id=>document.getElementById(id),api=window.studio;
 const clock=t=>`${Math.floor(t/60)}:${(t%60).toFixed(2).padStart(5,'0')}`;
@@ -114,12 +114,16 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
       }
       if(closed)return;
       if(scanCancelled){$('trim-status').textContent='已停止自动识别，请手动选择起点和终点。';return;}
-      scannedFrames=frames;scanAspect=video.videoWidth/video.videoHeight;candidates=detectSwingRanges(frames,source.duration,video.videoWidth/video.videoHeight).map(withPreroll);active=candidates.length?0:-1;renderCandidates();
-      if(candidates.length){setRange(candidates[0].start,candidates[0].end);await seek(video,candidates[0].start);const uncertain=candidates.filter(c=>['review','lowering'].includes(c.endReason)).length;$('trim-status').textContent=`找到 ${candidates.length} 段可能的挥杆；起杆前尽量保留 1.5 媒体秒（慢动作不等于真实秒，原片过短无法补齐）；收杆稳定后保留约 0.25 秒。${uncertain?`${uncertain} 段终点依据不足或按放松动作估计，请回放收杆核对。`:''}已全部勾选，请逐段预览后保存。`;}
+      scannedFrames=frames;scanAspect=video.videoWidth/video.videoHeight;candidates=detectSwingRanges(frames,source.duration,video.videoWidth/video.videoHeight).map(withPreroll);
+      // Reviewing a source whose clear swings were saved automatically: leave
+      // those unticked so they are not saved twice.
+      for(const c of candidates)if(alreadySaved(c,metadata.autoSaved)){c.enabled=false;c.saved=true;}
+      active=candidates.length?Math.max(0,candidates.findIndex(c=>c.enabled)):-1;renderCandidates();
+      if(candidates.length){setRange(candidates[active].start,candidates[active].end);await seek(video,candidates[active].start);const done=candidates.filter(c=>c.saved).length;const uncertain=candidates.filter(c=>['review','lowering'].includes(c.endReason)).length;$('trim-status').textContent=`找到 ${candidates.length} 段可能的挥杆；起杆前尽量保留 1.5 媒体秒（慢动作不等于真实秒，原片过短无法补齐）；收杆稳定后保留约 0.25 秒。${uncertain?`${uncertain} 段终点依据不足或按放松动作估计，请回放收杆核对。`:''}${done?`其中 ${done} 段之前已自动保存，没有勾选；`:'已全部勾选，'}请逐段预览后保存。`;}
       else{await seek(video,oldTime);$('trim-status').textContent='没有找到可靠的挥杆候选。请拖动进度条，手动标记起点与终点。';}
     }catch(e){failure=e.message;if(!closed)$('trim-status').textContent=`${e.message} 仍可手动选择片段。`;}
     finally{worker?.terminate();worker=null;scanning=false;if(!closed){$('trim-progress').hidden=true;$('trim-scrub').value=String(video.currentTime);controls();renderView();}}
-    if(!closed&&automatic){const plan=automaticImportPlan(candidates,source.duration);if(!failure&&plan.save)await save(true);else await defer(failure||plan.reason);}
+    if(!closed&&automatic){const plan=automaticImportPlan(candidates,source.duration);if(!failure&&plan.save)await save(true);else if(!failure&&plan.partial){for(const h of plan.hold)candidates[h.index].enabled=false;await save(true,plan);}else await defer(failure||plan.reason);}
   }
   $('trim-view-result').textContent='';$('trim-angle').value='auto';dialog.classList.remove('portrait-video');$('trim-queue').textContent=source.queue?.total>1?`第 ${source.queue.index} / ${source.queue.total} 个视频 · 已保存的片段会保留`:'';$('trim-cancel').textContent=source.queue?.total>1?'跳过这个视频':'取消导入';$('trim-stop-all').hidden=!(source.queue?.total>1);
   $('trim-captured-at').textContent=source.capturedAt?'拍摄时间：'+new Date(source.capturedAt).toLocaleString('zh-CN')+'（本机时区）':'拍摄时间未知 · 视频没有提供时间，保存后可补填';$('trim-name').textContent=source.name;$('trim-status').textContent='正在读取视频…';$('trim-candidate-wrap').hidden=true;$('trim-batch-list').replaceChildren();$('trim-progress').hidden=true;
@@ -141,7 +145,7 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
   bind('trim-finish-preview','click',async()=>{const r=range();await seek(video,Math.max(r.start,r.end-1.5));preview=true;await video.play();});
   bind('trim-preview','click',async()=>{const r=range();await seek(video,r.start);preview=true;await video.play();});
   video.addEventListener('timeupdate',()=>{$('trim-clock').textContent=`${clock(video.currentTime)} / ${clock(source.duration)}`;if(!scanning)$('trim-scrub').value=String(video.currentTime);if(preview&&video.currentTime>=+$('trim-end').value){video.pause();preview=false;}},{signal});
-  async function save(batch){
+  async function save(batch,partial=null){
     const chosen=batch?candidates.filter(c=>c.enabled).map(c=>({candidate:c})):[{candidate:active>=0?candidates[active]:null}];
     const ranges=chosen.map(({candidate})=>{
       const bounds=batch?{start:candidate.start,end:candidate.end}:range();
@@ -155,19 +159,32 @@ export async function trimImport(metadata,preparedSource=null,{automatic=false}=
     });
     saving=true;preview=false;video.pause();controls();$('trim-progress').hidden=false;$('trim-progress').value=0;$('trim-status').textContent='正在处理 '+ranges.length+' 段挥杆，完成后保存到 processed 文件夹…';
     poll=setInterval(()=>api.importProgress(source.token).then(n=>{if(!closed)$('trim-progress').value=n;}).catch(()=>{}),500);
-    try{const ids=await api.commitImportBatch(source.token,ranges,reports);release();finish(ids);}
+    try{const ids=partial?await api.commitImportPartial(source.token,ranges,reports,partial.reason,partial.hold.map(h=>buildReport(candidates[h.index],h.index,'deferred'))):await api.commitImportBatch(source.token,ranges,reports);if(closed)return;release();finish(ids);}
     catch(e){if(!closed){$('trim-status').textContent=e.message;saving=false;clearInterval(poll);$('trim-progress').hidden=true;controls();if(automatic)await defer('自动剪辑失败：'+e.message);}}
   }
   bind('trim-save','click',()=>save(false));bind('trim-save-all','click',()=>save(true));
   if(source.error){$('trim-status').textContent=source.error+' 可跳过这个视频，继续处理下一项。';if(automatic)await defer(source.error);return result;}
-  video.src=`studio://app/import/${source.token}`;video.load();
-  try{
-    await new Promise((resolve,reject)=>{
+  // Too long to scan automatically: keep it for manual work without first
+  // spending minutes converting it.
+  if(automatic&&source.duration>180){await defer('视频超过 3 分钟，请手动选取片段。');return result;}
+  const load=copy=>new Promise((resolve,reject)=>{
       const cleanup=()=>{clearTimeout(timer);video.removeEventListener('loadeddata',done);video.removeEventListener('error',fail);signal.removeEventListener('abort',abort);};
-      const done=()=>{cleanup();resolve();},fail=()=>{cleanup();reject(Error('无法预览这个格式，请先转换为 H.264 MP4。'));},abort=()=>{cleanup();reject(Error('已取消。'));};
+      // An unsupported picture track can still load as sound only.
+      const done=()=>{if(!video.videoWidth)return fail();cleanup();resolve();},fail=()=>{cleanup();reject(Error('无法预览这个格式，请先转换为 H.264 MP4。'));},abort=()=>{cleanup();reject(Error('已取消。'));};
       const timer=setTimeout(fail,15000);video.addEventListener('loadeddata',done,{once:true});video.addEventListener('error',fail,{once:true});signal.addEventListener('abort',abort,{once:true});
+      video.src=`studio://app/import/${source.token}${copy?'?preview':''}`;video.load();
     });
-    if(!closed){dialog.classList.toggle('portrait-video',video.videoHeight>video.videoWidth);ready=true;controls();if(source.duration<=180)void scan();else if(automatic)await defer('视频超过 3 分钟，请手动选取片段。');else $('trim-status').textContent='视频超过 3 分钟，请手动选取挥杆片段（最多 20 秒）。';}
+  try{
+    try{await load(false);}
+    catch(e){
+      if(closed)throw e;
+      $('trim-status').textContent='这个视频的格式不能直接播放（常见于 iPhone 的 HEVC），正在本机转换预览，原视频不变…';$('trim-progress').hidden=false;$('trim-progress').value=0;
+      const convert=setInterval(()=>api.importProgress(source.token).then(n=>{if(!closed)$('trim-progress').value=n;}).catch(()=>{}),500);
+      try{await api.preparePreview(source.token);}finally{clearInterval(convert);if(!closed)$('trim-progress').hidden=true;}
+      if(closed)return result;
+      await load(true);
+    }
+    if(!closed){dialog.classList.toggle('portrait-video',video.videoHeight>video.videoWidth);ready=true;controls();if(source.duration<=180)void scan();else $('trim-status').textContent='视频超过 3 分钟，请手动选取挥杆片段（最多 20 秒）。';}
   }catch(e){if(!closed){$('trim-status').textContent=e.message;if(automatic)await defer(e.message);}}
   return result;
 }

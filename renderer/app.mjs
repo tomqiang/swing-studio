@@ -23,6 +23,7 @@ const shotStamp=v=>v.captured_at?'拍摄 '+stamp(v.captured_at):'拍摄时间未
 const localInput=d=>{if(!d)return '';const t=new Date(d);return new Date(t.getTime()-t.getTimezoneOffset()*60000).toISOString().slice(0,16);};
 const media=id=>`studio://app/media/${encodeURIComponent(id)}`;
 const fmt=(n,d=1)=>n==null||!Number.isFinite(n)?'—':n.toFixed(d);
+const signed=n=>Number.isFinite(n)&&n>=.05?'+'+fmt(n):fmt(n);
 let user, profiles=[], switching=false, videos=[], outcomes=new Map(), pendingVideos=[], selected, page='capture', busy=false, worker, cancelled=false, toastTimer, comparePair;
 let stageState=null, stageSession=null, stageAttempts=[], stageKeyframe=null;
 function toast(message,error=false){$('toast').textContent=message;$('toast').classList.toggle('error',error);$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000);}
@@ -34,9 +35,9 @@ async function refresh(){[videos,pendingVideos]=await Promise.all([api.videos(),
 function renderPending(){
   $('pending-imports').hidden=!pendingVideos.length;
   $('pending-count').textContent=`待处理 · ${pendingVideos.length} 个视频`;
-  $('pending-list').innerHTML=pendingVideos.map(v=>`<div class="pending-row"><div><strong>${esc(v.name)}</strong><p class="caption">${esc(v.reason)}</p></div><button class="secondary" data-review-import="${esc(v.id)}">手动剪辑</button></div>`).join('');
+  $('pending-list').innerHTML=pendingVideos.map(v=>`<div class="pending-row"><div><strong>${esc(v.name)}</strong><p class="caption">${esc(v.reason)}</p></div><button class="secondary" data-review-import="${esc(v.id)}">手动剪辑</button><button class="text-button" data-discard-import="${esc(v.id)}">移除</button></div>`).join('');
 }
-on('pending-list','click',e=>{const b=e.target.closest('[data-review-import]');if(b)return importVideo(false,b.dataset.reviewImport);});
+on('pending-list','click',async e=>{const drop=e.target.closest('[data-discard-import]');if(drop){available();if(await api.discardPending(drop.dataset.discardImport)){await refresh();toast('已从待处理移除。');}return;}const b=e.target.closest('[data-review-import]');if(b)return importVideo(false,b.dataset.reviewImport);});
 async function enter(u){user=u;$('username').textContent=u.name;$('avatar').textContent=u.name[0];$('userhand').textContent='个人练习记录';$('user-select').value=u.id;$('retain-original').checked=await api.retainOriginal();await refresh();showPage('capture');$('startup-status').hidden=true;$('app').hidden=false;}
 function clearProfileView(){pausePlayers();selected=null;comparePair=null;videos=[];outcomes=new Map();observationRecords={};stageState=null;stageSession=null;stageAttempts=[];stageKeyframe=null;$('library-grid').replaceChildren();$('progress-content').replaceChildren();$('notes').value='';$('capture-title').value='';for(const id of ['player','compare-a','compare-b']){$(id).removeAttribute('src');$(id).load();}}
 on('user-select','change',async()=>{
@@ -50,6 +51,9 @@ on('user-select','change',async()=>{
   finally{switching=false;$('user-select').disabled=false;}
 });
 on('open-folder','click',()=>api.dataFolder());on('open-processed','click',()=>api.processedFolder());
+on('open-backups','click',()=>api.backupsFolder());
+async function renderBackup(){const info=await api.backupInfo(),when=/^studio-(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)/.exec(info.latest||'');$('backup-info').textContent=(info.state==='failed'?'今天的备份没有成功。':info.state==='damaged'?'资料库可能已损坏，今天没有备份。':'')+(when?`最近备份：${+when[2]} 月 ${+when[3]} 日 ${when[4]}:${when[5]}`:'还没有备份，下次启动时会自动备份。');}
+void renderBackup().catch(()=>{});
 document.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>{try{showPage(b.dataset.page);}catch(e){toast(e.message,true);}}));
 function metadata(){const auto=$('angle').value==='auto';return {title:$('capture-title').value.trim()||`${$('club').value} · 挥杆练习`,angle:auto?'unknown':$('angle').value,angle_source:auto?'auto':'manual',club:$('club').value,setup:$('setup').value.trim()||'默认机位'};}
 async function importVideo(fromPhone=false,reviewId=null,sourceVideoId=null){
@@ -60,7 +64,7 @@ async function importVideo(fromPhone=false,reviewId=null,sourceVideoId=null){
     while(source){
       const result=await trimImport(meta,source,{automatic});
       if(result?.cancelAll){stopped=true;break;}
-      if(result?.length)saved.push(...result);else if(result?.deferred)deferred++;else skipped++;
+      if(result?.length)saved.push(...result);else if(result?.deferred){saved.push(...(result.saved||[]));deferred++;}else skipped++;
       source=await api.nextImport();
     }
   }catch(e){failure=e;}
@@ -98,7 +102,7 @@ function renderAnalysis(){const a=selected.analysis;$('captured-at').value=local
   $('insight-title').textContent=report.title;$('insight-summary').textContent=report.summary;
   $('insight-state').textContent=report.state==='preview'?'自动估算 · 待核对':report.state==='confirmed'?'关键时刻已确认':'本地动作解读';
   $('insights').innerHTML=report.cards.map(c=>`<article class="insight-card" data-insight="${esc(c.id)}"><h3>${esc(c.title)}</h3><p class="insight-observation">${esc(c.observation)}</p><p class="caption">${esc(c.meaning)}</p><div class="insight-moments">${c.moments.map(t=>`<button class="secondary" data-seek="${t.time}">${esc(t.label)} · ${t.time.toFixed(2)} s ↗</button>`).join('')}</div><p class="insight-advice"><strong>下一步</strong>${esc(c.advice)}</p></article>`).join('');
-  $('metrics').innerHTML=metricHTML('上下杆时长比',fmt(m?.tempo,2),' : 1',a?.markers?.confirmed?'基于已确认时刻；数值大小没有统一优劣。':'基于候选时刻估算；尚未计入历史。')+metricHTML('最大头部位移',fmt(m?.headTravel),'% 躯干长度','从起杆到击球附近，鼻部相对起始位置的二维位移。')+metricHTML('躯干投影角变化',fmt(m?.torsoChange),'°','肩髋中点连线相对竖直方向的二维角度变化。')+metricHTML('冻结时长',m?.freezeDuration!=null?fmt(m.freezeDuration,1):'不可测','秒',freezeNote(a,m));
+  $('metrics').innerHTML=metricHTML('上下杆时长比',fmt(m?.tempo,2),' : 1',a?.markers?.confirmed?'基于已确认时刻；数值大小没有统一优劣。':'基于候选时刻估算；尚未计入历史。')+metricHTML('最大头部位移',fmt(m?.headTravel),'% 躯干长度','从起杆到击球附近，鼻部相对起始位置的二维位移。')+metricHTML('躯干投影角变化',fmt(m?.torsoChange),'°','肩髋中点连线相对竖直方向的二维角度变化。')+metricHTML('顶点时身体升高',signed(m?.bodyRiseTop),'% 躯干长度','肩髋中心相对起杆时的上下变化；正数是升高，负数是下沉。')+metricHTML('击球附近身体升高',signed(m?.bodyRiseImpact),'% 躯干长度','同一测量在击球附近的数值。')+metricHTML('冻结时长',m?.freezeDuration!=null?fmt(m.freezeDuration,1):'不可测','秒',freezeNote(a,m));
   for(const k of ['address','top','impact','settledAt'])$(`marker-${k}`).textContent=a?.markers?.[k]!=null?`${a.markers[k].toFixed(2)} s`:'未设置';
   if($('timing-choice'))$('timing-choice').value=a?.captureTiming?.choice||'unknown';
   $('confirm-markers').textContent=a?.markers?.confirmed?'重新确认并计算':'确认三个时刻并计算指标';
@@ -268,7 +272,7 @@ function renderProgressGroups(){const groups=new Map();for(const v of videos.fil
 function renderProgress(){const ref=videos.find(v=>v.id===$('progress-group').value);if(!ref){$('progress-content').innerHTML='<div class="empty"><h2>进步从第一段记录开始</h2><p>导入挥杆，确认分析结果后，就能在这里观察长期变化。</p></div>';return;}const summary=progressSummary(videos,ref);const list=videos.filter(v=>!v.is_reference&&v.angle===ref.angle&&v.club===ref.club&&v.setup===ref.setup);let content;
   if(summary.enough){const change=summary.recentSD-summary.earlySD;content=`<div class="trend-box"><p class="eyebrow">TEMPO CONSISTENCY</p><h2>最近三杆的节奏波动${Math.abs(change)<.05?'接近早期水平':change<0?'有所减小':'有所增大'}</h2><p>对比最早三杆和最近三杆的上下杆时长比标准差。波动减小表示这项指标更一致，不代表击球效果一定改善。</p><div class="trend-stats"><div><span>早期三杆 · 时长比标准差</span><strong>${fmt(summary.earlySD,2)}</strong></div><div><span>最近三杆 · 时长比标准差</span><strong>${fmt(summary.recentSD,2)}</strong></div></div><p class="caption">共 ${summary.count} 段有效记录；拍摄条件由你填写，请保持镜头位置、高度和构图一致。当前为小样本描述，不作统计显著性判断。</p></div>`;}
   else content=`<div class="trend-box"><h2>正在建立你的个人基线</h2><p>这一组已有 ${summary.count} 段可比较的有效分析。至少需要 6 段有拍摄时间的同条件视频，并确认关键时刻，才会比较早期与近期的节奏一致性。</p></div>`;
-  content+='<table class="progress-table"><thead><tr><th>练习时间</th><th>视频</th><th>时长比</th><th>头部位移</th><th>状态</th></tr></thead><tbody>'+list.map(v=>`<tr><td>${shotStamp(v)}</td><td><button data-open="${esc(v.id)}">${esc(v.title)}</button></td><td>${fmt(v.analysis?.metrics?.tempo,2)}</td><td>${fmt(v.analysis?.metrics?.headTravel)}%</td><td>${v.analysis?.markers?.confirmed?'已确认':v.analysis?'待确认':'待分析'}</td></tr>`).join('')+'</tbody></table>';$('progress-content').innerHTML=content;$('progress-content').querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openVideo(b.dataset.open).catch(e=>toast(e.message,true)));}
+  content+='<table class="progress-table"><thead><tr><th>练习时间</th><th>视频</th><th>时长比</th><th>头部位移</th><th>顶点升高</th><th>状态</th></tr></thead><tbody>'+list.map(v=>`<tr><td>${shotStamp(v)}</td><td><button data-open="${esc(v.id)}">${esc(v.title)}</button></td><td>${fmt(v.analysis?.metrics?.tempo,2)}</td><td>${fmt(v.analysis?.metrics?.headTravel)}%</td><td>${signed(v.analysis?.metrics?.bodyRiseTop)}%</td><td>${v.analysis?.markers?.confirmed?'已确认':v.analysis?'待确认':'待分析'}</td></tr>`).join('')+'</tbody></table>';$('progress-content').innerHTML=content;$('progress-content').querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openVideo(b.dataset.open).catch(e=>toast(e.message,true)));}
 on('progress-group','change',renderProgress);
 function renderHome(){const recent=videos.slice(0,3);$('home-recent').innerHTML=recent.length?recent.map(v=>`<button class="home-recent-card" data-home-video="${esc(v.id)}"><strong>${esc(v.title)}</strong><span>${shotStamp(v)} · ${angleName(v.angle)} →</span></button>`).join(''):'<p class="muted">上传第一段视频，开始留下你的练习记录。</p>';}
 on('home-recent','click',async e=>{const b=e.target.closest('[data-home-video]');if(b)await openVideo(b.dataset.homeVideo);});

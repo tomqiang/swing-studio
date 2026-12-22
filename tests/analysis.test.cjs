@@ -96,3 +96,19 @@ test('settled config is versioned and suggested markers carry settled provenance
   const m=suggestMarkers(f);
   assert.ok('settledAt' in m);assert.equal(m.settledSource,'auto');
 });
+test('vertical rise is signed, separate from sideways travel, scale-relative and absent without evidence',async()=>{
+  const {verticalRise,metrics}=await import('../renderer/analysis.mjs');
+  const body=(t,dx,dy,extra={})=>({t,poseCount:1,p:Array.from({length:33},(_,j)=>({x:.5+dx,y:([11,12].includes(j)?.3:[23,24].includes(j)?.5:.2)+dy,visibility:1})),...extra});
+  const markers={address:1,top:2,impact:2.5,confirmed:true};
+  const at=(t,top,impact,x)=>body(t,x*Math.min(1,Math.max(0,t-1)),t<=1?0:t<=2.15?top*Math.min(1,(t-1)/.8):impact);
+  const make=(top,impact,x=0)=>Array.from({length:91},(_,i)=>at(i/30,top,impact,x));
+  const near=(a,b)=>assert.ok(Math.abs(a-b)<.2,`${a} vs ${b}`);
+  const up=verticalRise(make(-.02,-.03,.1),markers);near(up.bodyRiseTop,10);near(up.headRiseTop,10);near(up.bodyRiseImpact,15);
+  near(verticalRise(make(.02,0),markers).bodyRiseTop,-10);
+  const sideways=metrics(make(0,0,.1),markers);near(sideways.bodyRiseTop,0);assert.ok(sideways.headTravel>40);
+  // One bad keypoint frame at the top does not decide the value.
+  const jitter=make(-.02,-.03);for(const p of jitter[60].p)p.y-=.2;near(verticalRise(jitter,markers).bodyRiseTop,10);
+  const hidden=make(-.02,-.03);for(const f of hidden)if(Math.abs(f.t-2)<=.11)f.p[23].visibility=.1;
+  assert.equal(verticalRise(hidden,markers).bodyRiseTop,null);assert.equal(verticalRise(make(0,0),{address:2,top:1,impact:3}).bodyRiseTop,null);
+  assert.equal(metrics(make(-.02,-.03),{...markers,confirmed:false}).bodyRiseTop,null);
+});

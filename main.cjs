@@ -8,6 +8,7 @@ const { Importer } = require('./importer.cjs');
 const { PhoneTransfer } = require('./phone-transfer.cjs');
 const { ImportQueue } = require('./import-queue.cjs');
 const { PendingImports } = require('./pending-imports.cjs');
+const { backupLibrary, listBackups, backupsFolder } = require('./library-backup.cjs');
 protocol.registerSchemesAsPrivileged([{ scheme: 'studio', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }]);
 const dataRoot = process.env.SWING_STUDIO_DATA || path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'SwingStudio');
 fs.mkdirSync(dataRoot, { recursive: true });
@@ -20,8 +21,16 @@ function handle(name, fn) {
   });
 }
 app.whenReady().then(async () => {
+  // Snapshot before Store opens and migrates the library.
+  const backup = backupLibrary(dataRoot);
+  if (backup.state === 'failed') console.error('backup', backup.error);
+  if (backup.state === 'damaged') {
+    const choice = await dialog.showMessageBox({ type: 'warning', title: '资料库可能已损坏', message: '资料库没有通过完整性检查，今天没有备份。', detail: `${backup.latest ? `最近一份完好的备份是 ${backup.latest.name}。` : '目前没有可用的备份。'}\n\n建议先退出，不要继续写入。恢复前请先复制整个数据文件夹。程序不会自动替换资料库，视频文件不受影响。`, buttons: ['退出并打开文件夹', '仍然打开'], defaultId: 0, cancelId: 0 });
+    if (choice.response === 0) { await shell.openPath(backup.latest ? backupsFolder(dataRoot) : dataRoot); app.quit(); return; }
+  }
   store = new Store(dataRoot);
   importer = new Importer(store);
+  await importer.removeStalePreviews();
   phone = new PhoneTransfer(dataRoot);
   importQueue = new ImportQueue(importer,()=>store.needUser());
   pendingImports = new PendingImports(store);
@@ -31,7 +40,7 @@ app.whenReady().then(async () => {
       let file;
       if(url.hostname==='app'&&url.pathname.startsWith('/thumbnail/'))return net.fetch(pathToFileURL(store.thumbnailFile(url.pathname.slice(11))).href);
       if (url.hostname === 'app' && (url.pathname.startsWith('/media/') || url.pathname.startsWith('/import/'))) {
-        file = url.pathname.startsWith('/import/') ? importer.need(url.pathname.slice(8)).file : store.file(url.pathname.slice(7));
+        file = url.pathname.startsWith('/import/') ? importer.previewSource(url.pathname.slice(8)) : store.file(url.pathname.slice(7));
         const size=fs.statSync(file).size,range=request.headers.get('range');
         let start=0,end=size-1,status=200;
         if(range){const m=/^bytes=(\d*)-(\d*)$/.exec(range);if(!m)return new Response('',{status:416});
@@ -86,7 +95,28 @@ app.whenReady().then(async () => {
   });
   handle('commit-import', (token,start,end) => importer.commit(token,start,end));
   handle('commit-import-batch', async(token,ranges,reports) => {const ids=await importer.commitBatch(token,ranges,reports);if(importQueue.current?.reviewId)await pendingImports.remove(importQueue.current.reviewId);return ids;});
+  handle('prepare-preview',token=>importer.preparePreview(token));
+  // Save the reliable swings of one source and keep the original in the
+  // pending list for the uncertain ones. The original is kept first, so a
+  // failure can never lose the swings that still need a human look.
+  handle('commit-import-partial',async(token,ranges,reports,reason,heldReports)=>{
+    const q=importQueue.current,p=importer.need(token);
+    if(!q||q.owner!==store.needUser().id||q.index<1||q.reviewId||importer.processing)throw Error('当前视频不可分开保存。');
+    const id=await pendingImports.keep(q.files[q.index-1],q.metadata,reason,heldReports);
+    try{const ids=await importer.commitBatch(token,ranges,reports);pendingImports.markSaved(id,ranges);return {saved:ids,deferred:id,reason};}
+    catch(e){
+      if(importer.pending!==p||p.controller.signal.aborted){await pendingImports.remove(id);throw e;}
+      const failed='自动剪辑失败，整段视频留待处理：'+e.message;pendingImports.setReason(id,failed);importer.close();await importer.whenIdle();
+      return {saved:[],deferred:id,reason:failed};
+    }
+  });
   handle('pending-imports',()=>pendingImports.list());
+  handle('discard-pending',async id=>{
+    if(phone.current||importQueue.current||importer.pending||importer.processing)throw Error('请先结束当前导入。');
+    const row=pendingImports.get(id),saved=row.metadata.autoSaved?.length;
+    const choice=await dialog.showMessageBox(win,{type:'question',buttons:['保留','移除'],defaultId:0,cancelId:0,title:'移除待处理视频',message:`移除“${row.name}”？`,detail:`会删除电脑上为它保留的这份视频副本，不能恢复。${saved?`已自动保存的 ${saved} 杆不受影响。`:''}手机里的原视频不受影响。`});
+    if(choice.response!==1)return false;await pendingImports.remove(id);return true;
+  });
   handle('defer-import',async (reason,reports)=>{
     const q=importQueue.current;if(!q||q.owner!==store.needUser().id||q.index<1||importer.processing)throw Error('当前视频不可转入待处理。');
     const index=q.index,pending=importer.pending;
@@ -136,6 +166,8 @@ app.whenReady().then(async () => {
     if (result.canceled) return false;
     fs.copyFileSync(file, result.filePath); return true;
   });
+  handle('backup-info', () => ({ state: backup.state, latest: listBackups(dataRoot)[0]?.name || null }));
+  handle('backups-folder', () => { fs.mkdirSync(backupsFolder(dataRoot), { recursive: true }); return shell.openPath(backupsFolder(dataRoot)); });
   handle('data-folder', () => { store.needUser(); return shell.openPath(dataRoot); });
   handle('study-source', key => {
     const sources={book:'https://www.simonandschuster.com/books/Ben-Hogans-Five-Lessons/Ben-Hogan/9781668024119',hogan:'https://www.golfdigest.com/story/how-to-develop-a-swing-that-repeats',outline:'https://www.perlego.com/book/5537071/ben-hogans-five-lessons-the-modern-fundamentals-of-golf-pdf'};

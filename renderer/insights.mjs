@@ -35,6 +35,16 @@ export function swingInsights(video,videos=[]){
     {id:'tempo',title:'节奏：上杆与下杆如何衔接',observation:`上杆 ${m.backswing.toFixed(2)} 秒，下杆 ${m.downswing.toFixed(2)} 秒，时长比 ${m.tempo.toFixed(2)} : 1。`,meaning:comparison('tempo','')||'这个比例描述你的节奏；单杆数值没有统一的优劣标准。',advice:baseline?'下一组录 3 杆同球杆练习，记录击球感觉；观察满意的几杆能否重复相近节奏，每次只试一种节奏调整。':'先核对顶点与击球附近，再录 3 杆同球杆、同机位的练习并记录击球感觉，建立自己的节奏基线。',moments:[at('起杆',markers.address),at('顶点',markers.top),at('击球附近',markers.impact)]},    {id:'head',title:`头部：重点复看${phase}`,observation:`鼻部最大二维位移为起杆时躯干长度的 ${value(m.headTravel)}%，发生在 ${peakHead.t.toFixed(2)} 秒；${direction}。`,meaning:comparison('headTravel','% 躯干长度')||'这是画面上的鼻部位移，不是重心，也不能单凭它判断是否“抬头”或“晃动过大”。',advice:`切换“起杆”和“最大位移”两帧，用 0.25× 复看${phase}；核对变化是否连续、镜头是否移动。下次保持同机位，对照击球感觉，不以完全固定头部为目标。`,moments:[at('起杆',markers.address),at('最大位移',peakHead.t)]},
     {id:'torso',title:'躯干：检查姿态变化的时刻',observation:`肩髋中点连线的二维投影角，最大变化 ${value(m.torsoChange)}°，发生在 ${peakTorso.t.toFixed(2)} 秒。`,meaning:comparison('torsoChange','°')||(['dtl','side'].includes(video.angle)?'侧面画面可辅助观察身体轮廓；这个角度不能直接判定提前伸展或转肩是否充分。':video.angle==='face'?'正面机位可辅助观察身体侧向姿态；这个角度不是三维转肩角。':'机位尚不明确，目前只描述二维投影变化；不能推断转肩或身体前倾是否合理。'),advice:'对照起杆与最大变化帧，慢放观察是连续转动还是识别点跳动。下一组保持镜头位置、高度和构图一致，再看这个变化是否重复出现。',moments:[at('起杆',markers.address),at('最大变化',peakTorso.t)]}
   ];
+  // Up/down only, so standing up in the backswing is not hidden inside the
+  // combined head distance. Older saved analyses lack the stored value; they
+  // are left out of the baseline until they are confirmed again.
+  if (m.bodyRiseTop != null) {
+    const past = history.map(v=>v.analysis.metrics.bodyRiseTop).filter(Number.isFinite);
+    const base = past.length>=3&&!video.is_reference&&!provisional ? median(past) : null;
+    const move = (n,where)=>n==null?null:Math.abs(n)<1?`${where}与起杆时基本持平`:`${where}比起杆时${n>0?'升高':'下沉'}了躯干长度的 ${value(Math.abs(n))}%`;
+    const parts=[move(m.bodyRiseTop,'顶点时身体中心'),move(m.headRiseTop,'顶点时头部'),move(m.bodyRiseImpact,'击球附近身体中心')].filter(Boolean);
+    cards.push({id:'rise',title:'起伏：身体有没有升高',observation:`${parts.join('；')}。`,meaning:base!=null?`与此前 ${past.length} 杆同条件记录的顶点中位数 ${base>0?'+':''}${value(base)}% 相比，${Math.abs(m.bodyRiseTop-base)<.05?'接近':`${m.bodyRiseTop>base?'更高':'更低'} ${value(Math.abs(m.bodyRiseTop-base))}%`}。这只说明变化，不代表好坏。`:'这里只算上下方向，不含左右移动，身体中心取肩和髋的中点。镜头移动或手持拍摄会直接影响这个数。',advice:'对照起杆和顶点两帧，看腰带和头顶的高度有没有变。下次把手机固定好，用同一机位录 3 杆，看升高的幅度是否每次都出现。',moments:[at('起杆',markers.address),at('顶点',markers.top),at('击球附近',markers.impact)]});
+  }
   // Freeze card only appears when a real-time freeze was actually measured;
   // it describes the duration and never labels it too long or too short.
   if (m.freezeDuration != null) {

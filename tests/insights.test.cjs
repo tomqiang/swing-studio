@@ -5,7 +5,7 @@ function sample(){
 }
 test('preview explains measurements and evidence without changing saved confirmation or history',async()=>{
   const {swingInsights}=await import('../renderer/insights.mjs');const v=sample(),saved=JSON.stringify(v);
-  const report=swingInsights(v);assert.equal(report.state,'preview');assert.equal(report.cards.length,3);assert.equal(report.metrics.tempo,1);
+  const report=swingInsights(v);assert.equal(report.state,'preview');assert.deepEqual(report.cards.map(c=>c.id),['tempo','head','torso','rise']);assert.equal(report.metrics.tempo,1);
   assert.match(report.cards[1].observation,/20.0%.*2.00 秒.*右/);assert.equal(report.cards[1].moments.at(-1).time,2);
   assert.ok(report.cards.every(c=>c.advice&&c.moments.length>=2));assert.equal(JSON.stringify(v),saved);
 });
@@ -39,4 +39,16 @@ test('baseline only uses earlier confirmed personal recordings with matching con
     const r=swingInsights(v,[...historical.slice(0,2),{...historical[2],...override}]);assert.doesNotMatch(r.cards[0].meaning,/中位数/);
   }
   v.analysis.markers.confirmed=false;assert.doesNotMatch(swingInsights(v,historical).cards[0].meaning,/中位数/);
+});
+test('rise card reports up/down only, with direction, and builds its baseline from records that have the value',async()=>{
+  const {swingInsights}=await import('../renderer/insights.mjs');const v=sample();v.analysis.markers.confirmed=true;
+  assert.match(swingInsights(v).cards.find(c=>c.id==='rise').observation,/身体中心与起杆时基本持平/); // sample moves sideways only
+  // 10% of the torso up at the top, back to 5% down at impact.
+  v.analysis.frames.forEach((f,i)=>{const dy=i<=30?-.03*Math.min(1,i/25):-.03+.045*Math.min(1,(i-30)/25);for(const p of f.p)p.y+=dy;});
+  const card=swingInsights(v).cards.find(c=>c.id==='rise');
+  assert.match(card.observation,/顶点时身体中心比起杆时升高了躯干长度的 1?\d\.\d%/);assert.match(card.observation,/击球附近身体中心比起杆时下沉了/);assert.doesNotMatch(card.meaning,/中位数/);
+  const old=n=>({...sample(),id:'old'+n,captured_at:'2026-10-0'+n,analysis:{...v.analysis,metrics:{tempo:2,headTravel:10,torsoChange:2,...(n<=2?{bodyRiseTop:2}:{})}}});
+  assert.doesNotMatch(swingInsights(v,[1,2,3].map(old)).cards.find(c=>c.id==='rise').meaning,/中位数/);
+  const full=[1,2,3].map(n=>({...old(n),analysis:{...v.analysis,metrics:{tempo:2,headTravel:10,torsoChange:2,bodyRiseTop:2}}}));
+  assert.match(swingInsights(v,full).cards.find(c=>c.id==='rise').meaning,/中位数 \+2\.0%.*更高.*不代表好坏/);
 });
